@@ -1,0 +1,58 @@
+[
+ [
+  "{}",
+  "{\n\t\"features\": {\n\t\t\"ghcr.io/a/b:1\": {\n\t\t\t\"l\": \"x\"\n\t\t},\n\t\t\"a:1\": {\n\t\t\t\"v\": \"2\",\n\t\t\t\"w\": true\n\t\t}\n\t}\n}"
+ ],
+ [
+  "{ }",
+  "{\n\t\"features\": {\n\t\t\"ghcr.io/a/b:1\": {\n\t\t\t\"l\": \"x\"\n\t\t},\n\t\t\"a:1\": {\n\t\t\t\"v\": \"2\",\n\t\t\t\"w\": true\n\t\t}\n\t}\n}"
+ ],
+ [
+  "{\n}",
+  "{\n\t\"features\": {\n\t\t\"ghcr.io/a/b:1\": {\n\t\t\t\"l\": \"x\"\n\t\t},\n\t\t\"a:1\": {\n\t\t\t\"v\": \"2\",\n\t\t\t\"w\": true\n\t\t}\n\t}\n}"
+ ],
+ [
+  "{\n\t\"image\": \"x\"\n}\n",
+  "{\n\t\"image\": \"x\",\n\t\"features\": {\n\t\t\"ghcr.io/a/b:1\": {\n\t\t\t\"l\": \"x\"\n\t\t},\n\t\t\"a:1\": {\n\t\t\t\"v\": \"2\",\n\t\t\t\"w\": true\n\t\t}\n\t}\n}\n"
+ ],
+ [
+  "{\n  // c\n  \"image\": \"x\", // d\n  \"y\": [1, 2]\n}",
+  "{\n  // c\n  \"image\": \"x\", // d\n\"y\": [\n\t1,\n\t2\n],\n\"features\": {\n\t\"ghcr.io/a/b:1\": {\n\t\t\"l\": \"x\"\n\t},\n\t\"a:1\": {\n\t\t\"v\": \"2\",\n\t\t\"w\": true\n\t}\n}\n}"
+ ],
+ [
+  "{\n    \"image\": \"x\",\n    \"features\": {\n        \"a:1\": {}\n    },\n}\n",
+  "{\n    \"image\": \"x\",\n    \"features\": {\n\t\t\"a:1\": {\n\t\t\t\"v\": \"2\",\n\t\t\t\"w\": true\n\t\t},\n\t\t\"ghcr.io/a/b:1\": {\n\t\t\t\"l\": \"x\"\n\t\t}\n    },\n}\n"
+ ],
+ [
+  "{\r\n    \"features\": {\"a\": {\"v\":\"1\"}},\r\n    \"z\": 1\r\n}",
+  "{\r\n\t\"features\": {\r\n\t\t\"a\": {\r\n\t\t\t\"v\": \"1\"\r\n\t\t},\r\n\t\t\"ghcr.io/a/b:1\": {\r\n\t\t\t\"l\": \"x\"\r\n\t\t},\r\n\t\t\"a:1\": {\r\n\t\t\t\"v\": \"2\",\r\n\t\t\t\"w\": true\r\n\t\t}\r\n\t},\r\n    \"z\": 1\r\n}"
+ ],
+ [
+  "{\"image\":\"x\",\"features\":{}}",
+  "{\n\t\"image\": \"x\",\n\t\"features\": {\n\t\t\"ghcr.io/a/b:1\": {\n\t\t\t\"l\": \"x\"\n\t\t},\n\t\t\"a:1\": {\n\t\t\t\"v\": \"2\",\n\t\t\t\"w\": true\n\t\t}\n\t}\n}"
+ ],
+ [
+  "{\n    \"features\": {\n    }\n}",
+  "{\n\t\"features\": {\n\t\t\"ghcr.io/a/b:1\": {\n\t\t\t\"l\": \"x\"\n\t\t},\n\t\t\"a:1\": {\n\t\t\t\"v\": \"2\",\n\t\t\t\"w\": true\n\t\t}\n    }\n}"
+ ],
+ [
+  "{\n  \"image\": \"x\"\n  // \"features\": {},\n}\n",
+  "{\n\"image\": \"x\",\n\"features\": {\n\t\"ghcr.io/a/b:1\": {\n\t\t\"l\": \"x\"\n\t},\n\t\"a:1\": {\n\t\t\"v\": \"2\",\n\t\t\"w\": true\n\t}\n}\n  // \"features\": {},\n}\n"
+ ],
+ [
+  "{\n\t\"features\": {\n\t\t\"b\": {\"x\": 1} /* c */\n\t}\n}",
+  "{\n\t\"features\": {\n\t\t\"b\": {\n\t\t\t\"x\": 1\n\t\t},\n\t\t\"ghcr.io/a/b:1\": {\n\t\t\t\"l\": \"x\"\n\t\t},\n\t\t\"a:1\": {\n\t\t\t\"v\": \"2\",\n\t\t\t\"w\": true\n\t\t} /* c */\n\t}\n}"
+ ],
+ [
+  "{ \"features\": null, \"a\": {\"b\": [ {}, [] ]} }",
+  "{\n\t\"features\": {\n\t\t\"ghcr.io/a/b:1\": {\n\t\t\t\"l\": \"x\"\n\t\t},\n\t\t\"a:1\": {\n\t\t\t\"v\": \"2\",\n\t\t\t\"w\": true\n\t\t}\n\t},\n\t\"a\": {\n\t\t\"b\": [\n\t\t\t{},\n\t\t\t[]\n\t\t]\n\t}\n}"
+ ],
+ [
+  "// top\n{\n        \"image\": \"é😀\",\n        \"n\": {}\n}\n",
+  "// top\n{\n        \"image\": \"é😀\",\n\t\t\"n\": {},\n\t\t\"features\": {\n\t\t\t\"ghcr.io/a/b:1\": {\n\t\t\t\t\"l\": \"x\"\n\t\t\t},\n\t\t\t\"a:1\": {\n\t\t\t\t\"v\": \"2\",\n\t\t\t\t\"w\": true\n\t\t\t}\n\t\t}\n}\n"
+ ],
+ [
+  "{\n\"a\":1\n,\"features\":{\"q\":{}},\"c\":2}",
+  "{\n\"a\":1\n,\n\"features\": {\n\t\"q\": {},\n\t\"ghcr.io/a/b:1\": {\n\t\t\"l\": \"x\"\n\t},\n\t\"a:1\": {\n\t\t\"v\": \"2\",\n\t\t\"w\": true\n\t}\n},\n\"c\": 2\n}"
+ ]
+]

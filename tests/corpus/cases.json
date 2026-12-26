@@ -1,0 +1,29 @@
+{
+  "template-javascript-node": { "template": "ghcr.io/devcontainers/templates/javascript-node", "check": "node --version; npm --version; id -un" },
+  "template-typescript-node": { "template": "ghcr.io/devcontainers/templates/typescript-node", "check": "node --version; tsc --version; id -un" },
+  "template-python": { "template": "ghcr.io/devcontainers/templates/python", "check": "python --version; id -un" },
+  "template-go": { "template": "ghcr.io/devcontainers/templates/go", "check": "go version; id -un" },
+  "template-rust": { "template": "ghcr.io/devcontainers/templates/rust", "check": "cargo --version; id -un" },
+  "template-java": { "template": "ghcr.io/devcontainers/templates/java", "check": "java -version 2>&1; id -un" },
+  "template-cpp": { "template": "ghcr.io/devcontainers/templates/cpp", "check": "g++ --version | head -1; cmake --version | head -1; id -un" },
+  "template-docker-outside-of-docker": { "template": "ghcr.io/devcontainers/templates/docker-outside-of-docker", "check": "docker version --format '{{.Server.Os}}'; id -un" },
+  "template-docker-in-docker": { "template": "ghcr.io/devcontainers/templates/docker-in-docker", "check": "for i in $(seq 30); do docker info > /dev/null 2>&1 && break; sleep 1; done; docker ps -q | wc -l; id -un" },
+  "template-postgres": { "template": "ghcr.io/devcontainers/templates/postgres", "check": "python --version; for i in $(seq 30); do (exec 3<> /dev/tcp/localhost/5432) 2> /dev/null && echo database && break; sleep 1; done; id -un" },
+
+  "try-node": { "repository": "https://github.com/microsoft/vscode-remote-try-node", "commit": "56c12dca911e43bea1e9ac73dd2f6937bd892c56", "check": "node --version; ls node_modules | wc -l" },
+  "try-python": { "repository": "https://github.com/microsoft/vscode-remote-try-python", "commit": "2cde56f21795a211ab9e739d0039b95d795d8e87", "check": "python -c 'import flask; print(\"flask\")'" },
+  "try-go": { "repository": "https://github.com/microsoft/vscode-remote-try-go", "commit": "542656ae0ed7563f71e8cffc265321bd6c2d1c89", "check": "go version; go vet ./... && echo ok" },
+  "try-rust": { "repository": "https://github.com/microsoft/vscode-remote-try-rust", "commit": "1abac5a88306beeed679f5274c593bab5e44e5e9", "check": "cargo run --quiet" },
+  "try-java": { "repository": "https://github.com/microsoft/vscode-remote-try-java", "commit": "d475a65f42699fff48d623a517305efca9cece78", "check": "java -version 2>&1; mvn --version | head -1" },
+  "try-cpp": { "repository": "https://github.com/microsoft/vscode-remote-try-cpp", "commit": "a673af1023cdf1680a09593e1b445baede839247", "check": "g++ main.cpp -o /tmp/main && /tmp/main" },
+  "try-php": { "repository": "https://github.com/microsoft/vscode-remote-try-php", "commit": "43b84de8aecc36092c532bca938c9497d761dd79", "check": "php --version | head -1; id -un" },
+  "try-dotnet": { "repository": "https://github.com/microsoft/vscode-remote-try-dotnet", "commit": "6b6dac443d1129f6401716da6fd91ce0a6ff5c1d", "check": "dotnet --version; id -un" },
+
+  "flask": { "repository": "https://github.com/pallets/flask", "commit": "49943b5a94413a530761350f04e896f76e8d620e", "check": "python --version; id -un", "fails": "its onCreateCommand needs a file that does not exist" },
+  "github-cli": { "repository": "https://github.com/cli/cli", "commit": "0c8853fe5d5b5ec65e967daaf026b1f8ea130771", "check": "go version; id -un; ls /usr/local/share/ssh-init.sh" },
+  "jekyll": { "repository": "https://github.com/jekyll/jekyll", "commit": "97c3bdc822df9d5bea4c269b29a28de5a5e29d70", "check": "ruby --version", "fails": "its Dockerfile installs packages that Debian has removed" },
+  "devcontainers-cli": { "repository": "https://github.com/devcontainers/cli", "commit": "2e62051db877ec9fb151f836e25fa685c0283c29", "check": "node --version; ls node_modules | wc -l; for i in $(seq 30); do docker info > /dev/null 2>&1 && break; sleep 1; done; docker ps -q | wc -l" },
+  "astro": { "repository": "https://github.com/withastro/astro", "commit": "828cedfc8053dff8adc671cd2b62734de5cfa228", "check": "node --version; id -un", "skip-post-create": true },
+  "lobsters": { "repository": "https://github.com/lobsters/lobsters", "commit": "af5497b5caad2f5a601737e382b692d389a8d10f", "check": "ruby --version; gh --version | head -1; id -un", "skip-post-create": true },
+  "mastodon": { "repository": "https://github.com/mastodon/mastodon", "commit": "aa681189f3ef03f319cdb8674c3bdb623f6da4f1", "folder": "mastodon", "check": "ruby --version; id -un", "skip-post-create": true }
+}

@@ -1,0 +1,16 @@
+#!/bin/bash
+# Put on the PATH as `docker`: labels everything that is created, so it can be found and removed.
+# What Docker Compose creates already has the project's labels.
+args=()
+for arg in "$@"; do
+	args+=("$arg")
+	# `buildx create` makes a builder, which has no labels.
+	if [[ -z $done && $arg =~ ^(run|build|create)$ && "$previous $arg" != 'buildx create' ]]; then
+		args+=(--label dcforge.test=1)
+		done=1
+	fi
+	# Only options and `buildx` can come before the command.
+	[[ $arg == -* || $arg == buildx || $previous == -* ]] || done=1
+	previous=$arg
+done
+exec /usr/bin/docker "${args[@]}"

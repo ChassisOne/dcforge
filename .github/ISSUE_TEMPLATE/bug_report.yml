@@ -1,0 +1,53 @@
+name: Bug report
+description: Something does not work, or works differently from the official CLI
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+      description: The command line, and the output with `--log-level debug`. Please remove secrets first.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: config
+    attributes:
+      label: Configuration
+      description: The devcontainer.json, and the Dockerfile or Compose file if it has one. A small example or a link to a public repository helps most.
+      render: jsonc
+    validations:
+      required: true
+  - type: dropdown
+    id: official
+    attributes:
+      label: Does the official Dev Containers CLI do the same?
+      options:
+        - I did not try
+        - It works there
+        - It fails there too
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version of dcforge
+      description: The last line of `dcforge --help`
+      placeholder: dcforge 0.1.0
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system and architecture
+      placeholder: Ubuntu 24.04, x86_64
+    validations:
+      required: true
+  - type: textarea
+    id: engine
+    attributes:
+      label: Container engine
+      description: The output of `docker version`, `docker compose version` and `docker buildx version`, or `podman version`. On macOS also what runs Docker, for example Docker Desktop or colima.
+      render: text
+    validations:
+      required: true
