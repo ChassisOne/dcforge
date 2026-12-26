@@ -31,7 +31,7 @@ serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
 tar = { version = "0.4", default-features = false }
 # Newer versions need Rust 1.85.
-ureq = { version = "~3.2", default-features = false, features = ["rustls"] }
+ureq = { version = "~3.6", default-features = false, features = ["rustls"] }
 url = "2"
 # Newer versions need Rust 1.85.
 yaml-rust2 = { version = "~0.10", default-features = false }
