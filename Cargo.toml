@@ -34,7 +34,7 @@ tar = { version = "0.4", default-features = false }
 ureq = { version = "~3.2", default-features = false, features = ["rustls"] }
 url = "2"
 # Newer versions need Rust 1.85.
-yaml-rust2 = { version = "~0.10", default-features = false }
+yaml-rust2 = { version = "~0.13", default-features = false }
 
 [lints.clippy]
 # Errors end the program, so their size does not matter.
