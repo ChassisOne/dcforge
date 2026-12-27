@@ -19,11 +19,23 @@ say() { printf '%s\n' "$*"; }
 fail() { say "install.sh: $*" >&2; exit 1; }
 has() { command -v "$1" > /dev/null 2>&1; }
 
+# download <url> <file> [progress], which is only shown if stderr is a terminal.
 download() {
+	progress=
+	if [ -n "${3:-}" ] && [ -t 2 ]; then progress=1; fi
 	if has curl; then
-		curl --proto '=https,file' --tlsv1.2 -fsSL -o "$2" "$1"
+		if [ -n "$progress" ]; then quiet=-#; else quiet=-s; fi
+		curl --proto '=https,file' --tlsv1.2 "$quiet" -fSL -o "$2" "$1"
 	elif has wget; then
-		wget -q -O "$2" "$1"
+		if [ -n "$progress" ]; then
+			# BusyBox and old versions don't have this option, and show the progress without -q.
+			case $(wget --help 2>&1) in
+			*--show-progress*) wget -q --show-progress -O "$2" "$1" ;;
+			*) wget -O "$2" "$1" ;;
+			esac
+		else
+			wget -q -O "$2" "$1"
+		fi
 	else
 		fail "curl or wget is required"
 	fi || fail "could not download $1"
@@ -95,7 +107,7 @@ main() {
 	archive=dcforge-$target.tar.gz
 	say "Downloading $url/$archive"
 	download "$url/SHA256SUMS" "$temporary/SHA256SUMS"
-	download "$url/$archive" "$temporary/$archive"
+	download "$url/$archive" "$temporary/$archive" progress
 	expected=$(awk -v name="$archive" '$2 == name || $2 == "*" name { print $1 }' "$temporary/SHA256SUMS")
 	[ -n "$expected" ] || fail "SHA256SUMS has no entry for $archive"
 	actual=$(sha256 "$temporary/$archive")

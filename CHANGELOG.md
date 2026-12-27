@@ -4,6 +4,10 @@ All notable changes are listed here. The format is that of [Keep a Changelog](ht
 
 ## [Unreleased]
 
+### Changed
+
+- `install.sh` shows the progress of the download if it runs in a terminal.
+
 ## [0.1.0] - 2026-12-26
 
 The first release. It follows version 0.93.0 of the official Dev Containers CLI.

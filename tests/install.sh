@@ -17,6 +17,13 @@ run || bad "installs"
 grep -q "not in your PATH" "$work/out" || bad "PATH"
 ok "installs only dcforge, and says that the folder is not in the PATH"
 
+if grep -q '[%#]' "$work/out"; then bad "progress without a terminal"; fi
+# As in `curl ... | sh`: stdin is a pipe, and the rest a terminal.
+python3 -c 'import pty, sys; sys.exit(pty.spawn(sys.argv[1:]) != 0)' \
+	"$shell" -c 'cat "$1" | "$2" -s -- --to "$3"' - "$script" "$shell" "$work/terminal" < /dev/null > "$work/out" 2>&1 || bad "terminal"
+[ "$("$work/terminal/dcforge" --version)" = 0.93.0 ] && grep -q '100[.,]0%' "$work/out" || bad "progress in a terminal"
+ok "shows the progress only in a terminal"
+
 run --to "$work/bin with space" --with-devcontainer || bad "folder"
 [ "$(readlink "$work/bin with space/devcontainer")" = dcforge ] || bad "link"
 run --to "$work/bin with space" --with-devcontainer || bad "again"
