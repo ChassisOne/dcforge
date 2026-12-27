@@ -1,6 +1,6 @@
 [package]
 name = "dcforge"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 rust-version = "1.81"
 description = "A fast implementation of the Dev Containers CLI: the same commands and output, without Node.js"
