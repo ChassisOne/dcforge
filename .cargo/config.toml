@@ -1,0 +1,4 @@
+# `cargo update` chooses versions that work with `rust-version` in Cargo.toml. Dependabot uses this too.
+# Cargo older than 1.84 ignores it, with a warning.
+[resolver]
+incompatible-rust-versions = "fallback"

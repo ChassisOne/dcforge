@@ -102,6 +102,6 @@ Bug reports with a small configuration are the best help. [CONTRIBUTING.md](CONT
 
 ## License and thanks
 
-[MIT](LICENSE). Large parts are ported from the [Dev Containers CLI](https://github.com/devcontainers/cli), copyright Microsoft Corporation, also under the MIT License. Thanks to its authors for the specification, the CLI, and tests that this project can run too. [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) has the licenses of everything in the program.
+[MIT](LICENSE). Large parts are ported from the [Dev Containers CLI](https://github.com/devcontainers/cli), copyright Microsoft Corporation, also under the MIT License. Thanks to its authors for the specification, the CLI, and tests that this project can run too. The [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) in each release archive has the licenses of everything in the program.
 
 Docker, Podman, Visual Studio Code and other names are trademarks of their owners and only used to say what dcforge works with.

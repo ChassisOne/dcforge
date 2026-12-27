@@ -11,7 +11,7 @@ targets = [
 yanked = "deny"
 
 [licenses]
-# All of these allow using the crates in a program under the MIT License. Their notices are in THIRD_PARTY_NOTICES.md.
+# All of these allow using the crates in a program under the MIT License. Their notices are in the THIRD_PARTY_NOTICES.md of release archives.
 allow = [
   "MIT",
   "Apache-2.0",

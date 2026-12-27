@@ -102,6 +102,6 @@ dcforge down                    # 删除容器，项目文件会保留
 
 ## 许可证与致谢
 
-[MIT](LICENSE)。大部分代码移植自 [Dev Containers CLI](https://github.com/devcontainers/cli)，版权归 Microsoft Corporation 所有，同样采用 MIT 许可证。感谢其作者提供了规范、CLI 以及本项目也能运行的测试。程序中所有内容的许可证见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+[MIT](LICENSE)。大部分代码移植自 [Dev Containers CLI](https://github.com/devcontainers/cli)，版权归 Microsoft Corporation 所有，同样采用 MIT 许可证。感谢其作者提供了规范、CLI 以及本项目也能运行的测试。程序中所有内容的许可证见每个发布压缩包里的 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 Docker、Podman、Visual Studio Code 等名称是其所有者的商标，这里仅用于说明 dcforge 可以与什么配合使用。

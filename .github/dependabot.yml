@@ -1,17 +1,19 @@
 version: 2
 updates:
+  # One pull request that changes only Cargo.lock, within the versions that Cargo.toml allows.
+  # Because of .cargo/config.toml, it has no versions that need a newer Rust than `rust-version`.
   - package-ecosystem: cargo
     directory: /
     schedule:
-      interval: weekly
+      interval: monthly
+    versioning-strategy: lockfile-only
     groups:
       crates:
         patterns: ["*"]
-        update-types: [minor, patch]
   - package-ecosystem: github-actions
     directory: /
     schedule:
-      interval: weekly
+      interval: monthly
     groups:
       actions:
         patterns: ["*"]

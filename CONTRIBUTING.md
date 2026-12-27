@@ -34,7 +34,8 @@ CI uses the latest stable Rust for `fmt` and `clippy`. [Testing](docs/testing.md
 - Add a test: a unit test in the file you change, a case in `tests/compat` if both CLIs can do it, or a test in `tests/extra` if only dcforge can.
 - Don't change stdout or exit codes, unless the official CLI does the same. Intended differences belong in [docs/compatibility.md](docs/compatibility.md#differences).
 - Add an entry to [CHANGELOG.md](CHANGELOG.md) if users will notice the change.
-- New dependencies need a reason. Run `scripts/third-party.py` after changes to `Cargo.lock`.
+- New dependencies need a reason, and a license that `deny.toml` allows. The list of crates and their licenses is made for each release.
+- Dependabot only updates `Cargo.lock`, to versions that `Cargo.toml` allows and that work with Rust 1.81. `cargo update --dry-run --verbose` also shows the others, such as a new 0.x version. Those are updated by hand, because the code may have to change.
 - Code that is ported from another project needs a compatible license and a note in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 Your contribution is licensed under the [MIT License](LICENSE).

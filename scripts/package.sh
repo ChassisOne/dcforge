@@ -17,7 +17,9 @@ case $target in
 # Cargo leaves the symbols in if its own tool for this does not work, with only a warning.
 *-apple-darwin) strip "$temporary/$name/dcforge" ;;
 esac
-install -m 644 LICENSE THIRD_PARTY_NOTICES.md README.md CHANGELOG.md "$temporary/$name"
+install -m 644 LICENSE README.md CHANGELOG.md "$temporary/$name"
+scripts/third-party.py > "$temporary/$name/THIRD_PARTY_NOTICES.md"
+chmod 644 "$temporary/$name/THIRD_PARTY_NOTICES.md"
 # No attributes and user names of the machine that packs it.
 if tar --version | grep -q bsdtar; then
 	set -- --no-xattrs --no-mac-metadata --uid 0 --gid 0 --uname "" --gname ""
