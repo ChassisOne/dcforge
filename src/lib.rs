@@ -40,6 +40,8 @@ mod shell;
 mod shell_quote;
 mod stop;
 mod subst;
+#[allow(dead_code)] // Used by the next commits.
+mod task;
 mod templates;
 mod up;
 mod user_commands;

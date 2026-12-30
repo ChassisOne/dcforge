@@ -168,6 +168,13 @@ impl Worktree {
     }
 }
 
+/// The repository's `.git` folder on the host, if the folder is in a linked worktree.
+pub fn common_dir(folder: &str) -> Option<String> {
+    let tree = Worktree::find(folder)?;
+    let git_dir = Worktree::host_path(&tree.folder, &tree.git_dir);
+    Some(paths::resolve(&git_dir, &tree.common_dir))
+}
+
 /// The repository's `.git` folder, if the workspace is a linked worktree and the container would
 /// not have it where Git looks for it. Nothing in the repository changes.
 pub fn common_dir_mount(workspace_root: &str, mounts: &[Mount], log: &Log) -> Option<Mount> {
