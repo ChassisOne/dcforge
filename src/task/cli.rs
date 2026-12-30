@@ -1,6 +1,6 @@
 //! The commands of `dcforge task`.
 
-use super::{Task, TASK_LABEL, WORKSPACE_LABEL};
+use super::{ports, Task, TASK_LABEL, WORKSPACE_LABEL};
 use crate::cli::{
     exec_exit_code, exit_code, log_error, log_start, print_result, result, up_options, Found,
 };
@@ -11,7 +11,7 @@ use crate::js::Obj;
 use crate::log::{Level, Log};
 use crate::options::Args;
 use crate::{container, exec, lockfile, oci, paths, process, stop, up};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::process::ExitCode;
 
 type Entries = Vec<(&'static str, Option<Value>)>;
@@ -20,6 +20,7 @@ pub fn run(args: &Args, positionals: &[String]) -> ExitCode {
     match args.command() {
         "task up" => run_up(args, false),
         "task resume" => run_up(args, true),
+        "task ports" => run_ports(args),
         "task pause" => run_pause(args),
         "task exec" | "task shell" => run_exec(args, positionals),
         name => {
@@ -117,12 +118,33 @@ fn run_up(args: &Args, must_exist: bool) -> ExitCode {
             dev_container(&task, &docker)?;
         }
         let up = task_up(&task, args, &docker, &args.oci(&docker.log)?)?;
-        Ok(up_entries(&task, up))
+        let ports = ports(&task, &docker)?;
+        Ok(up_entries(&task, up, ports))
     });
     print(&log, outcome)
 }
 
-fn up_entries(task: &Task, up: up::Success) -> Entries {
+/// Where the ports of all containers of the task are.
+fn ports(task: &Task, docker: &Docker) -> Result<Value> {
+    let containers = task_containers(task, docker)?;
+    Ok(ports::to_json(&ports::mappings(&containers)))
+}
+
+fn run_ports(args: &Args) -> ExitCode {
+    let log = args.log(&Obj::new());
+    let outcome = task_from_args(args, &docker(args, None)).and_then(|task| {
+        let docker = docker(args, Some(&task));
+        dev_container(&task, &docker)?;
+        let ports = ports(&task, &docker)?;
+        Ok(vec![
+            ("taskId", Some(task.id.into())),
+            ("ports", Some(ports)),
+        ])
+    });
+    print(&log, outcome)
+}
+
+fn up_entries(task: &Task, up: up::Success, ports: Value) -> Entries {
     vec![
         ("taskId", Some(task.id.clone().into())),
         ("name", Some(task.name().into())),
@@ -133,7 +155,7 @@ fn up_entries(task: &Task, up: up::Success) -> Entries {
             "remoteWorkspaceFolder",
             up.remote_workspace_folder.map(Value::from),
         ),
-        ("ports", Some(json!([]))),
+        ("ports", Some(ports)),
     ]
 }
 
@@ -202,20 +224,29 @@ fn run_pause(args: &Args) -> ExitCode {
     print(&log, outcome)
 }
 
+/// What all containers of the task have. Those from its images also have its ID, but not the other
+/// label.
+fn container_labels(task: &Task) -> Vec<String> {
+    vec![task.id_label(), WORKSPACE_LABEL.to_owned()]
+}
+
+/// The containers of the task with all of its Compose project.
+fn task_containers(task: &Task, docker: &Docker) -> Result<Vec<Value>> {
+    let containers = docker.containers(&container_labels(task))?;
+    let project = containers.iter().find_map(|c| label(c, PROJECT_LABEL));
+    match project {
+        Some(project) => docker.containers(&[format!("{PROJECT_LABEL}={project}")]),
+        None => Ok(containers),
+    }
+}
+
 /// Stops the containers. The caller has the lock of the task.
 fn pause(task: &Task, docker: &Docker) -> Result<stop::Stopped> {
-    // Containers from an image of the task also have its label, but not the other one.
-    let labels = vec![task.id_label(), WORKSPACE_LABEL.to_owned()];
-    let mut containers = docker.containers(&labels)?;
-    let project = containers.iter().find_map(|c| label(c, PROJECT_LABEL));
-    if let Some(project) = project {
-        containers = docker.containers(&[format!("{PROJECT_LABEL}={project}")])?;
-    }
-    stop_deaf(&containers, docker);
+    stop_deaf(&task_containers(task, docker)?, docker);
     let options = stop::Options {
         location: &task.location(),
         container_id: None,
-        id_labels: Some(labels),
+        id_labels: Some(container_labels(task)),
         remove: false,
         remove_volumes: false,
     };

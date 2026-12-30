@@ -2,6 +2,8 @@
 //! Docker Compose project, ports and volumes. What belongs to a task is only known by its labels.
 
 pub mod cli;
+pub mod compose;
+pub mod ports;
 
 use crate::config::Location;
 use crate::docker::{CONFIG_FILE_LABEL, HOST_FOLDER_LABEL};

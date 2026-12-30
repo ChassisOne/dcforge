@@ -12,7 +12,7 @@ use crate::log::{Level, Log};
 use crate::metadata::{self, Metadata};
 use crate::process::read_chunks;
 use crate::subst::Context;
-use crate::task::Task;
+use crate::task::{self, Task};
 use crate::{compose, lifecycle, oci, paths, stop, worktree};
 use serde_json::{json, Value};
 use std::cell::OnceCell;
@@ -185,6 +185,9 @@ impl Up<'_> {
     /// Finds or starts the container of the service with Docker Compose.
     fn open_compose(&mut self, workspace_root: &str) -> Result<Success> {
         let task = self.options.task.as_ref();
+        if task.is_some() {
+            self.docker.check_compose_for_tasks()?;
+        }
         let task_project = task.map(Task::compose_project);
         let project = compose::Project::read_as(self.docker, self.config, task_project.as_deref())?;
         let mut name = project.name(workspace_root)?;
@@ -256,6 +259,8 @@ impl Up<'_> {
             e.describe(description)
         })?;
         let mut files = project.files();
+        // Before the generated files, which build and start what this one names.
+        files.extend(self.task_files(project)?);
         let restored = self.container.as_ref().and_then(|c| {
             let labels = c["Config"]["Labels"].as_object()?;
             compose::persisted_files(labels, self.log())
@@ -285,6 +290,30 @@ impl Up<'_> {
             };
             e.describe(description)
         })
+    }
+
+    /// The options for the file with what is different in a task.
+    fn task_files(&self, project: &compose::Project) -> Result<Vec<String>> {
+        let Some(task) = &self.options.task else {
+            return Ok(Vec::new());
+        };
+        let version = project.version_prefix()?;
+        let made = task::compose::task_override(project.resolved(), &version, task, true);
+        for warning in &made.warnings {
+            self.log().write(warning, Level::Warning);
+        }
+        if made.content.is_empty() {
+            return Ok(Vec::new());
+        }
+        let text = format!(
+            "Docker Compose override file for the task:\n{}",
+            made.content
+        );
+        self.log().debug(&text);
+        let folder = self.options.build.persisted_folder()?;
+        let prefix = format!("{}-{}", task::compose::FILE_PREFIX, task.id);
+        let file = compose::write_override(&folder, &prefix, true, &made.content)?;
+        Ok(vec!["-f".to_owned(), file])
     }
 
     /// Builds the images unless the container exists. Returns the options for the override files.
@@ -537,7 +566,10 @@ impl Up<'_> {
         metadata: Option<&str>,
     ) -> Vec<String> {
         let config = &self.config.config;
-        let run_args = str_list(config.get("runArgs"));
+        let mut run_args = str_list(config.get("runArgs"));
+        if self.options.task.is_some() {
+            run_args = task::ports::rewrite_run_args(&run_args);
+        }
         let mut args = Vec::new();
         let mut add = |values: &[&str]| args.extend(values.iter().map(|v| v.to_string()));
         add(&["run", "--sig-proxy=false", "-a", "STDOUT", "-a", "STDERR"]);
@@ -546,7 +578,12 @@ impl Up<'_> {
             Some(port @ (Value::Number(_) | Value::String(_))) => vec![port.clone()],
             _ => Vec::new(),
         };
-        for port in &ports {
+        if self.options.task.is_some() {
+            for port in task::ports::rewrite_app_ports(config.get("appPort")) {
+                add(&["-p", &port]);
+            }
+        }
+        for port in ports.iter().filter(|_| self.options.task.is_none()) {
             let text = to_js_string(port);
             add(&[
                 "-p",

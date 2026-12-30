@@ -3,7 +3,10 @@
 import contextlib
 import json
 import os
+import shlex
+import shutil
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -275,3 +278,64 @@ def test_task_shell_command(t):
     up = t.cli("task up").ok().json
     assert t.cli("task shell", "--", "sh", "-c", "echo $PWD").ok().out == up["remoteWorkspaceFolder"] + "\n"
     assert t.cli("task shell", stdin="echo $((40 + 2))\n").ok().out == "42\n"
+
+
+def test_task_ports_two_worktrees(t):
+    def check(configure, expected):
+        used = []
+        for ws in both(t, configure):
+            up = t.cli("task up", ws=ws).ok().json
+            ports = t.cli("task ports", ws=ws).ok().json
+            assert ports == {"outcome": "success", "taskId": up["taskId"], "ports": up["ports"]}, ports
+            found = [(p.get("service"), p["containerPort"], p["protocol"]) for p in up["ports"]]
+            assert found == expected and all(p["hostIp"] == "127.0.0.1" for p in up["ports"]), up
+            used += [p["hostPort"] for p in up["ports"]]
+        assert len(set(used)) == 2 * len(expected), used
+
+    check(lambda: t.image(appPort=[8080], runArgs=["-p", "9000:9000"]), [(None, 8080, "tcp"), (None, 9000, "tcp")])
+    db = {"image": t.base, "command": "sleep 600", "ports": ["5432:80"], "labels": {"dcforge.test": "1"}}
+    # Another configuration file, so also another task.
+    for t.ws in [folder(t, "third"), folder(t, "fourth")]:
+        t.compose(services={"db": db})
+    first, second = [folder(t, name) for name in ["third", "fourth"]]
+    ups = [t.cli("task up", ws=ws).ok().json for ws in [first, second]]
+    ports = [up["ports"] for up in ups]
+    assert all(len(p) == 1 and p[0]["service"] == "db" and p[0]["containerPort"] == 80 for p in ports), ports
+    assert ports[0][0]["hostPort"] != ports[1][0]["hostPort"] and ports[0][0]["hostIp"] == "127.0.0.1", ports
+    # The files are restored then, and the ports stay local.
+    t.cli("task pause", ws=first).ok()
+    again = t.cli("task resume", ws=first).ok().json
+    assert again["containerId"] == ups[0]["containerId"] and again["ports"][0]["hostIp"] == "127.0.0.1", again
+
+
+def test_task_ports_old_up_unchanged(t):
+    with contextlib.closing(socket.socket()) as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    t.image(appPort=[port])
+    container = t.cli("up").ok().json["containerId"]
+    bindings = t.inspect(container)["HostConfig"]["PortBindings"]
+    assert bindings == {f"{port}/tcp": [{"HostIp": "127.0.0.1", "HostPort": str(port)}]}, bindings
+
+
+def test_task_compose_too_old(t):
+    t.compose()
+    fake = os.path.join(t.folder, "docker")
+
+    def check(version, name, *expected):
+        script = f"""#!/bin/sh
+if [ "$1" = compose ]; then
+  [ "$*" = "compose version --short" ] && echo {version} && exit
+  [ "$*" = "compose version" ] && echo "{name} version {version}" && exit
+  exit 1
+fi
+exec {shlex.quote(shutil.which(t.options.docker_path))} "$@"
+"""
+        t.write({fake: script})
+        os.chmod(fake, 0o755)
+        result = t.cli("task up", "--docker-path", fake)
+        assert result.code == 1 and all(text in result.err for text in expected), result.err
+        assert t.docker("ps", "-aq", "--filter", f"label=devcontainer.local_folder={os.path.realpath(t.ws)}") == ""
+
+    check("2.20.0", "Docker Compose", "Docker Compose 2.24.4 or later", "Found 2.20.0")
+    check("1.0.6", "podman-compose", "podman-compose is not supported", "Found podman-compose")

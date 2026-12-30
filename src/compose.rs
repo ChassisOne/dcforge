@@ -17,7 +17,7 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const PROJECT_LABEL: &str = "com.docker.compose.project";
-const SERVICE_LABEL: &str = "com.docker.compose.service";
+pub const SERVICE_LABEL: &str = "com.docker.compose.service";
 pub const FILES_LABEL: &str = "com.docker.compose.project.config_files";
 /// The beginning of the names of the generated files.
 const BUILD_FILE: &str = "docker-compose.devcontainer.build";
@@ -37,6 +37,11 @@ impl ComposeCli {
     /// Unknown versions count as new ones.
     fn is_older_than(&self, version: &[u64]) -> bool {
         parse_version(&self.version).is_some_and(|v| compare_versions(&v, version).is_lt())
+    }
+
+    /// Whether files can replace what others have with `!override` and `!reset`.
+    fn supports_override_tag(&self) -> bool {
+        !self.is_podman_compose && !self.is_older_than(&[2, 24, 4])
     }
 }
 
@@ -86,6 +91,20 @@ impl Docker {
     pub fn compose_finds_projects(&self) -> Result<bool> {
         let cli = self.compose()?;
         Ok(!cli.is_podman_compose && !cli.is_older_than(&[2, 0, 0]))
+    }
+
+    /// Fails if the files for a task would not work.
+    pub fn check_compose_for_tasks(&self) -> Result<()> {
+        let cli = self.compose()?;
+        if cli.supports_override_tag() {
+            return Ok(());
+        }
+        let found = if cli.is_podman_compose {
+            "podman-compose"
+        } else {
+            &cli.version
+        };
+        Err(Error::described(format!("dcforge task commands need Docker Compose 2.24.4 or later (it can also run against Podman's socket), because they override parts of the Compose file. Found {found}. podman-compose is not supported.")))
     }
 
     /// Runs a command that must not find the Compose files of the current folder.
@@ -325,6 +344,11 @@ impl<'a> Project<'a> {
             Value::Object(resolved) => resolved,
             _ => Obj::new(),
         })
+    }
+
+    /// The output of `docker compose config`.
+    pub fn resolved(&self) -> &Obj {
+        &self.resolved
     }
 
     /// The options for the files and profiles.
@@ -848,7 +872,7 @@ fn escape_dollar(text: &str) -> String {
 }
 
 /// Escapes text for single quotes.
-fn quoted(text: &str) -> String {
+pub fn quoted(text: &str) -> String {
     format!("'{}'", escape_dollar(text).replace('\'', "''"))
 }
 
@@ -1003,6 +1027,24 @@ mod tests {
 
     fn obj(v: Value) -> Obj {
         v.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn override_tag_versions() {
+        let supports = |version: &str, is_podman_compose| {
+            let cli = ComposeCli {
+                version: version.into(),
+                path: String::new(),
+                args: Vec::new(),
+                is_podman_compose,
+            };
+            cli.supports_override_tag()
+        };
+        for version in ["2.24.4", "2.30.0", "v5.4.0", "5.4.0-desktop.1"] {
+            assert!(supports(version, false), "{version}");
+        }
+        assert!(!supports("2.24.3", false) && !supports("2.20.0", false));
+        assert!(!supports("5.0.0", true));
     }
 
     #[test]
