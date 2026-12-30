@@ -131,6 +131,9 @@ class Case:
             self.docker("pod", "rm", "-f", f"pod_{project}", check=False)
         names = self.docker("images", "--format", "{{.Repository}}:{{.Tag}}", check=False).split()
         mine = [n for n in names if self.name_in(n)]
+        tasks = {(c["Config"]["Labels"] or {}).get("dev.dcforge.task") for c in containers} - {None}
+        for task in tasks:
+            mine += self.docker("images", "-q", "--filter", f"label=dev.dcforge.task={task}", check=False).split()
         if mine:
             self.docker("rmi", "-f", *mine, check=False)
         if os.path.exists(self.folder):

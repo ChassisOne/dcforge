@@ -192,3 +192,86 @@ def test_task_uid_both_sides_compose(t):
     linux_docker(t)
     t.compose(remoteUser="dev")
     check_uid(t)
+
+
+def status(t, container):
+    return t.inspect(container)["State"]["Status"]
+
+
+def test_task_exec_auto_resume(t):
+    t.image()
+    up = t.cli("task up").ok().json
+    paused = t.cli("task pause").ok().json
+    assert paused == {"outcome": "success", "taskId": up["taskId"], "containerIds": [up["containerId"]]}, paused
+    assert status(t, up["containerId"]) == "exited"
+    result = t.cli("task exec", "--", "sh", "-c", "echo hi").ok()
+    assert result.out == "hi\n", result.out
+    assert f"Resuming task {up['name']}." in result.err, result.err
+    assert status(t, up["containerId"]) == "running"
+    result = t.cli("task exec", "--", "sh", "-c", "exit 7")
+    assert result.code == 7 and "Resuming" not in result.err, result.err
+
+
+def test_task_exec_resume_keeps_input(t):
+    t.image(postStartCommand="cat > /dev/null")
+    t.cli("task up").ok()
+    t.cli("task pause").ok()
+    assert t.cli("task exec", "--", "cat", stdin="typed").ok().out == "typed"
+
+
+def test_task_exec_without_environment(t):
+    t.image()
+    for command in [["task exec", "--", "true"], ["task shell", "--", "true"], ["task resume"]]:
+        result = t.cli(*command)
+        assert result.code == 1 and "Run 'dcforge task up' first" in result.err, result.err
+    # Without anything to pause.
+    assert t.cli("task pause").ok().json["containerIds"] == []
+    # An environment of the old commands is not the task's.
+    old = t.cli("up").ok().json["containerId"]
+    assert t.cli("task exec", "--", "true").code == 1
+    assert t.cli("task pause").ok().json["containerIds"] == [] and status(t, old) == "running"
+
+
+def test_task_pause_resume_compose(t):
+    t.compose(services={"db": {"image": t.base, "command": "sleep 600", "labels": {"dcforge.test": "1"}}})
+    up = t.cli("task up").ok().json
+
+    def running():
+        return t.docker("ps", "-q", "--filter", f"label=com.docker.compose.project={up['composeProjectName']}").split()
+
+    assert len(running()) == 2
+    started = time.time()
+    paused = t.cli("task pause").ok().json
+    assert time.time() - started < 6  # `sleep` ignores SIGTERM, and Docker would wait for 10 s.
+    assert paused["composeProjectName"] == up["composeProjectName"] and len(paused["containerIds"]) == 2, paused
+    assert running() == []
+    assert t.cli("task resume").ok().json == up
+    assert len(running()) == 2
+
+
+def test_task_pause_lets_services_end(t):
+    command = "trap 'sleep 1; echo ended; exit 0' TERM; while :; do sleep 0.1; done"
+    service = {"image": t.base, "command": ["sh", "-c", command], "labels": {"dcforge.test": "1"}}
+    # The init process has no handler for signals either, but waits for them.
+    t.compose(services={"db": service, "init": {**service, "init": True}})
+    up = t.cli("task up").ok().json
+    t.cli("task pause").ok()
+    for name in ["db", "init"]:
+        assert "ended" in t.docker("logs", f"{up['composeProjectName']}-{name}-1"), name
+
+
+def test_task_pause_only_own(t):
+    t.image()
+    up = t.cli("task up").ok().json
+    # As if it was started from an image of the task, whose label it has then.
+    other = t.docker("run", "-d", "--name", f"dcforge-x-{t.name}", "--label", "dcforge.test=1",
+                     "--label", f"{TASK}={up['taskId']}", "--label", f"test={t.folder}", t.base, "sleep", "600").strip()
+    assert t.cli("task pause").ok().json["containerIds"] == [up["containerId"]]
+    assert status(t, other) == "running"
+
+
+def test_task_shell_command(t):
+    t.image()
+    up = t.cli("task up").ok().json
+    assert t.cli("task shell", "--", "sh", "-c", "echo $PWD").ok().out == up["remoteWorkspaceFolder"] + "\n"
+    assert t.cli("task shell", stdin="echo $((40 + 2))\n").ok().out == "42\n"

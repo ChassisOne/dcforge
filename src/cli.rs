@@ -340,10 +340,14 @@ fn run_exec(args: &Args, command: &[String]) -> ExitCode {
     let docker = args.docker(&location, &Obj::new());
     let result = find(args, &location, &docker)
         .and_then(|found| exec::exec(found, &args.container_options(), &docker, command));
+    exec_exit_code(&docker.log, result)
+}
+
+pub(crate) fn exec_exit_code(log: &Log, result: Result<u8>) -> ExitCode {
     match result {
         Ok(code) => ExitCode::from(code),
         Err(e) => {
-            log_error(&docker.log, &e);
+            log_error(log, &e);
             // Of the command that failed, which is not the one to execute.
             let code = e.code.filter(|c| *c != 0);
             let code = code.or(e.signal.map(|s| 128 + s)).unwrap_or(1);
