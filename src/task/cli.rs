@@ -1,32 +1,42 @@
 //! The commands of `dcforge task`.
 
-use super::{ports, Task, TASK_LABEL, WORKSPACE_LABEL};
+use super::state::{self, TaskState};
+use super::{ports, Task, TaskLock, TASK_LABEL, WORKSPACE_LABEL};
 use crate::cli::{
-    exec_exit_code, exit_code, log_error, log_start, print_result, result, up_options, Found,
+    exec_exit_code, exit_code, fail, log_error, log_start, print_result, result, up_options, Found,
 };
 use crate::compose::PROJECT_LABEL;
+use crate::config::Location;
 use crate::docker::{self, Docker};
 use crate::error::{Error, Result};
 use crate::js::Obj;
 use crate::log::{Level, Log};
 use crate::options::Args;
 use crate::{container, exec, lockfile, oci, paths, process, stop, up};
-use serde_json::Value;
+use serde_json::{json, Value};
+use std::io::Write;
 use std::process::ExitCode;
+use std::time::SystemTime;
 
 type Entries = Vec<(&'static str, Option<Value>)>;
 
 pub fn run(args: &Args, positionals: &[String]) -> ExitCode {
+    // An empty variable in a script must not lead to the current folder.
+    for name in ["task", "workspace-folder", "config"] {
+        if args.is_empty(name) {
+            let text = format!("The value of --{name} is empty.");
+            return fail(&args.log(&Obj::new()), &Error::described(text));
+        }
+    }
     match args.command() {
         "task up" => run_up(args, false),
         "task resume" => run_up(args, true),
         "task ports" => run_ports(args),
         "task pause" => run_pause(args),
         "task exec" | "task shell" => run_exec(args, positionals),
-        name => {
-            eprintln!("'{name}' does not exist yet.");
-            ExitCode::FAILURE
-        }
+        "task rm" => run_rm(args),
+        "task list" => run_list(args),
+        _ => run_gc(args),
     }
 }
 
@@ -59,14 +69,19 @@ fn task_from_args(args: &Args, docker: &Docker) -> Result<Task> {
         let folder = args.path("workspace-folder").unwrap_or_else(paths::cwd);
         return Task::resolve(&folder, args.path("config").as_deref());
     };
+    if !state::is_id(&id) {
+        return Err(unknown_task(&id));
+    }
     let labels = [format!("{TASK_LABEL}={id}"), WORKSPACE_LABEL.to_owned()];
     let container = docker.find_container(&labels)?;
     let task = container.and_then(|c| Task::from_labels(&c["Config"]["Labels"]));
-    task.ok_or_else(|| {
-        Error::described(format!(
-            "There is no task with the ID '{id}'. 'dcforge task list' shows all."
-        ))
-    })
+    task.ok_or_else(|| unknown_task(&id))
+}
+
+fn unknown_task(id: &str) -> Error {
+    Error::described(format!(
+        "There is no task with the ID '{id}'. 'dcforge task list' shows all."
+    ))
 }
 
 /// Docker for the folder of the task, or for the current one until the task is known.
@@ -253,6 +268,151 @@ fn pause(task: &Task, docker: &Docker) -> Result<stop::Stopped> {
     stop::stop(&options, docker)
 }
 
+fn run_rm(args: &Args) -> ExitCode {
+    let log = args.log(&Obj::new());
+    let run = || {
+        let docker = docker(args, None);
+        // Not only for tasks that have containers.
+        let given = args.text("task");
+        let id = match &given {
+            Some(id) if state::is_id(id) => id.clone(),
+            Some(id) => return Err(unknown_task(id)),
+            None => task_from_args(args, &docker)?.id,
+        };
+        log_start(&docker.log, &Location::default());
+        let _lock = TaskLock::new(&id)?;
+        let removed = state::remove(&docker, &id)?;
+        if given.is_some() && removed.is_empty() {
+            return Err(unknown_task(&id));
+        }
+        Ok(vec![
+            ("taskId", Some(id.into())),
+            ("removed", Some(removed.to_json())),
+        ])
+    };
+    print(&log, run())
+}
+
+fn run_list(args: &Args) -> ExitCode {
+    let docker = docker(args, None);
+    let tasks = match state::list(&docker) {
+        Ok(tasks) => tasks,
+        Err(e) if args.bool("json") => return print(&docker.log, Err(e)),
+        Err(e) => return fail(&docker.log, &e),
+    };
+    if args.bool("json") {
+        let tasks: Vec<_> = tasks.iter().map(task_json).collect();
+        return exit_code(print_result(&json!({ "tasks": tasks })));
+    }
+    let header = ["TASK", "NAME", "STATUS", "PORTS", "WORKSPACE"];
+    let mut rows = vec![header.map(str::to_owned).to_vec()];
+    for task in &tasks {
+        let ports: Vec<_> = ports::mappings(&task.containers)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let missing = if task.workspace_exists {
+            ""
+        } else {
+            " (missing)"
+        };
+        rows.push(vec![
+            task.id.clone(),
+            task.name.clone(),
+            task.status.name().to_owned(),
+            if ports.is_empty() {
+                "-".into()
+            } else {
+                ports.join(",")
+            },
+            format!("{}{missing}", task.workspace),
+        ]);
+    }
+    let written = std::io::stdout().write_all(table(&rows).as_bytes());
+    exit_code(written.is_ok())
+}
+
+fn task_json(task: &TaskState) -> Value {
+    result(vec![
+        ("taskId", Some(task.id.as_str().into())),
+        ("name", Some(task.name.as_str().into())),
+        ("status", Some(task.status.name().into())),
+        ("workspaceFolder", Some(task.workspace.as_str().into())),
+        ("configFile", Some(task.config.as_str().into())),
+        ("workspaceExists", Some(task.workspace_exists.into())),
+        (
+            "composeProjectName",
+            task.compose_project.as_deref().map(Value::from),
+        ),
+        (
+            "ports",
+            Some(ports::to_json(&ports::mappings(&task.containers))),
+        ),
+        ("created", Some(task.created.as_str().into())),
+    ])
+}
+
+/// Aligns the columns of rows that have the same number of them.
+fn table(rows: &[Vec<String>]) -> String {
+    let columns = rows.first().map_or(0, Vec::len);
+    let length = |row: &Vec<String>, column: usize| row[column].chars().count();
+    let width = |column| rows.iter().map(|row| length(row, column)).max();
+    let widths: Vec<_> = (0..columns).filter_map(width).collect();
+    let mut text = String::new();
+    for row in rows {
+        let cells = row.iter().zip(&widths);
+        let line: Vec<_> = cells.map(|(c, width)| format!("{c:width$}")).collect();
+        text += line.join("  ").trim_end();
+        text.push('\n');
+    }
+    text
+}
+
+fn run_gc(args: &Args) -> ExitCode {
+    let docker = docker(args, None);
+    print(&docker.log, gc(args, &docker))
+}
+
+/// Removes the environments of tasks that are not needed anymore.
+fn gc(args: &Args, docker: &Docker) -> Result<Entries> {
+    let days = args.text("stopped-days").unwrap_or_default();
+    let days: u64 = days.parse().map_err(|_| {
+        Error::described(format!("Not a number of days for --stopped-days: {days}"))
+    })?;
+    let dry_run = args.bool("dry-run");
+    log_start(&docker.log, &Location::default());
+    let candidates = |tasks: &[TaskState]| state::gc_candidates(tasks, SystemTime::now(), days);
+    let tasks = state::list(docker)?;
+    let (mut removed, mut failed) = (Vec::new(), Vec::new());
+    for (id, reason) in candidates(&tasks) {
+        if !dry_run {
+            let _lock = TaskLock::new(&id)?;
+            // It could have been started or removed while we waited.
+            if !candidates(&state::list(docker)?)
+                .iter()
+                .any(|(i, _)| *i == id)
+            {
+                continue;
+            }
+            if let Err(e) = state::remove(docker, &id) {
+                log_error(&docker.log, &e);
+                failed.push(id);
+                continue;
+            }
+        }
+        let name = tasks.iter().find(|t| t.id == id).map(|t| t.name.as_str());
+        removed.push(json!({"taskId": id, "name": name, "reason": reason.name()}));
+    }
+    if !failed.is_empty() {
+        let text = format!("Failed to remove the environments {}.", failed.join(", "));
+        return Err(Error::described(text));
+    }
+    Ok(vec![
+        ("dryRun", Some(dry_run.into())),
+        ("removed", Some(removed.into())),
+    ])
+}
+
 fn label<'a>(container: &'a Value, name: &str) -> Option<&'a str> {
     container["Config"]["Labels"][name].as_str()
 }
@@ -298,6 +458,13 @@ fn ignores_sigterm(status: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prints_table() {
+        let rows = [["ID", "NAME"], ["1", "long name"], ["1234", "b"]];
+        let rows: Vec<Vec<String>> = rows.iter().map(|r| r.map(str::to_owned).to_vec()).collect();
+        assert_eq!(table(&rows), "ID    NAME\n1     long name\n1234  b\n");
+    }
 
     #[test]
     fn finds_who_ignores_sigterm() {

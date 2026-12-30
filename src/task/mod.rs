@@ -5,6 +5,7 @@ pub mod cli;
 pub mod compose;
 pub mod names;
 pub mod ports;
+pub mod state;
 pub mod volumes;
 
 use crate::config::Location;
@@ -191,7 +192,19 @@ impl Task {
     /// Waits until no other process changes the environment. It ends with the process, also when
     /// that is killed.
     pub fn lock(&self) -> Result<TaskLock> {
-        let path = lock_file(&self.id)?;
+        TaskLock::new(&self.id)
+    }
+}
+
+/// Held until it is dropped.
+pub struct TaskLock {
+    _file: std::fs::File,
+}
+
+impl TaskLock {
+    /// For the ID of a task.
+    pub fn new(id: &str) -> Result<Self> {
+        let path = lock_file(id)?;
         let mut options = std::fs::OpenOptions::new();
         let options = options.create(true).truncate(false).write(true);
         let file = options.open(&path).map_err(|e| Error::open(&e, &path))?;
@@ -204,11 +217,6 @@ impl Task {
         }
         Ok(TaskLock { _file: file })
     }
-}
-
-/// Held until it is dropped.
-pub struct TaskLock {
-    _file: std::fs::File,
 }
 
 fn lock_file(id: &str) -> Result<String> {

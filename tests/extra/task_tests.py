@@ -438,6 +438,9 @@ def test_task_fixed_volume_name(t):
     task_exec(t, first, "echo A > /data/v")
     assert task_exec(t, second, "ls /data") == ""
     assert {v for v in volumes(t) if v.endswith(old)} == {f"dcforge-{up.json['taskId']}-{old}" for up in ups}
+    t.cli("task rm", ws=first).ok()
+    assert {v for v in volumes(t) if v.endswith(old)} == {f"dcforge-{ups[1].json['taskId']}-{old}"}
+    assert service_container(t, ups[1], "db")["State"]["Status"] == "running"
 
 
 def test_task_fixed_network_name(t):
@@ -588,3 +591,171 @@ def test_worktree_old_up_not_protected(t):
     git = [m for m in details["Mounts"] if ".git" in m["Destination"]]
     assert [m["Source"].endswith(os.path.join(main, ".git")) and m["RW"] for m in git] == [True], git
     assert not [e for e in details["Config"]["Env"] if e.startswith("GIT_CONFIG")]
+
+
+def own_docker(t):
+    """Options for commands that would also find the tasks of others. Containers need the label of `case`."""
+    path = os.path.join(t.folder, "own-docker")
+    docker = shlex.quote(shutil.which(t.options.docker_path))
+    t.write({path: f"""#!/bin/sh
+[ "$1" = ps ] && exec {docker} "$@" --filter "label=dcforge.case={t.name}"
+exec {docker} "$@"
+"""})
+    os.chmod(path, 0o755)
+    return ["--docker-path", path]
+
+
+def image_case(t, **config):
+    run_args = config.pop("runArgs", [])
+    t.image(runArgs=["--label", f"dcforge.case={t.name}", *run_args], **config)
+
+
+def compose_case(t, db=None, **config):
+    case = {"labels": {"dcforge.test": "1", "dcforge.case": t.name}}
+    t.compose(services={"db": sleeper(t, **{**case, **(db or {})})}, app=case, **config)
+
+
+def resources(t, task):
+    """The names of everything that has the task's label."""
+    found = {("container", n) for n in t.docker("ps", "-aq", "--filter", f"label={TASK}={task}").split()}
+    found |= {("volume", v) for v in volumes(t, f"label={TASK}={task}")}
+    found |= {("network", n) for n in networks(t, f"label={TASK}={task}")}
+    return found | {("image", i) for i in t.docker("images", "-q", "--filter", f"label={TASK}={task}").split()}
+
+
+def test_task_rm_only_own(t):
+    (first, second), ups = up_both(t, lambda: compose_case(t, mounts=["source=cache,target=/cache,type=volume"], remoteUser="dev"))
+    task, other = [up.json["taskId"] for up in ups]
+    decoy, foreign, image = f"dcforge-{task}-decoy", f"dcforge-x-{t.name}-foreign", f"dcforge-x-{t.name}-own"
+    try:
+        t.docker("volume", "create", decoy)
+        # From an image of the task, whose label it inherits.
+        t.docker("build", "-t", f"vsc-x-{task}", "--label", f"{TASK}={task}", "-", stdin=f"FROM {t.base}\nRUN true\n")
+        t.docker("build", "-t", image, "-", stdin=f"FROM vsc-x-{task}\nRUN echo > /x\n")
+        t.docker("run", "-d", "--name", foreign, "--label", f"test={t.folder}", image, "sleep", "600")
+        before = resources(t, other)
+        kinds = {kind for kind, _ in resources(t, task)}
+        assert {"container", "volume", "network", "image"} <= kinds, kinds
+        result = t.cli("task rm", "--log-level", "debug", ws=first).ok()
+        assert "--volumes" not in result.err and result.json["taskId"] == task, result.err
+        removed = result.json["removed"]
+        assert len(removed["containers"]) == 2 and len(removed["networks"]) == 1, removed
+        assert removed["volumes"] == [f"{ups[0].json['composeProjectName']}_cache"], removed
+        assert f"vsc-x-{task}:latest" in removed["images"], removed
+        assert resources(t, task) == {("container", t.docker("ps", "-aq", "--filter", f"name={foreign}")),
+                                      ("image", t.docker("images", "-q", image))}
+        assert status(t, foreign) == "running" and decoy in volumes(t)
+        assert resources(t, other) == before
+        assert t.cli("task exec", "--", "true", ws=second).ok()
+        assert os.path.exists(f"{first}/.devcontainer/devcontainer.json")
+        # Nothing is left to remove.
+        assert t.cli("task rm", ws=first).ok().json["removed"] == {"containers": [], "volumes": [], "networks": [], "images": []}
+    finally:
+        t.docker("rm", "-f", foreign, check=False)
+        t.docker("volume", "rm", decoy, check=False)
+        t.docker("rmi", "-f", image, f"vsc-x-{task}", check=False)
+
+
+def test_task_rm_refuses_foreign_project(t):
+    compose_case(t)
+    up = t.cli("task up").ok().json
+    project = up["composeProjectName"]
+    other = t.docker("run", "-d", "--label", "dcforge.test=1", "--label", f"com.docker.compose.project={project}",
+                     "--label", f"devcontainer.local_folder={t.folder}/elsewhere", t.base, "sleep", "600")
+    result = t.cli("task rm")
+    assert result.code == 1 and "elsewhere" in result.err, result.err
+    assert status(t, other) == "running" and status(t, up["containerId"]) == "running"
+
+
+def test_task_list_json(t):
+    (first, second), ups = up_both(t, lambda: image_case(t, appPort=[8080]))
+    own = own_docker(t)
+    shutil.rmtree(second)
+    tasks = {task["taskId"]: task for task in t.cli("task list", "--json", *own, ws=False).ok().json["tasks"]}
+    assert set(tasks) == {up.json["taskId"] for up in ups}, tasks
+    for up, ws, exists in zip(ups, [first, second], [True, False]):
+        task = tasks[up.json["taskId"]]
+        assert task.pop("created").startswith("20")
+        assert task == {"taskId": up.json["taskId"], "name": up.json["name"], "status": "running", "workspaceExists": exists,
+                        "configFile": f"{os.path.realpath(ws)}/.devcontainer/devcontainer.json",
+                        "workspaceFolder": os.path.realpath(ws), "ports": up.json["ports"]}, task
+    table = t.cli("task list", *own, ws=False).ok().out.splitlines()
+    assert table[0].split() == ["TASK", "NAME", "STATUS", "PORTS", "WORKSPACE"] and len(table) == 3, table
+    assert [line.endswith(" (missing)") for line in sorted(table[1:], key=lambda l: "missing" in l)] == [False, True], table
+    port = ups[0].json["ports"][0]["hostPort"]
+    assert any(f"8080->127.0.0.1:{port}" in line for line in table), table
+
+
+def test_task_rm_by_id_after_worktree_deleted(t):
+    compose_case(t, mounts=["source=cache,target=/cache,type=volume"])
+    task = t.cli("task up").ok().json["taskId"]
+    shutil.rmtree(t.ws)
+    assert t.cli("task pause", "--task", task, ws=False).ok().json["taskId"] == task
+    t.cli("task rm", "--task", task, ws=False).ok()
+    assert resources(t, task) == set()
+    for unknown in [task, "x"]:
+        result = t.cli("task rm", "--task", unknown, ws=False)
+        assert result.code == 1 and "There is no task" in result.err, result.err
+
+
+def test_task_empty_options(t):
+    """An empty variable in a script must not remove the environment of the current folder."""
+    t.image()
+    up = t.cli("task up").ok().json
+    for option in ["--task", "--workspace-folder", "--config"]:
+        result = t.cli("task rm", option, "", ws=False, cwd=t.ws)
+        assert result.code == 1 and f"--{option.strip('-')} is empty" in result.err, result.err
+    assert status(t, up["containerId"]) == "running"
+    assert t.cli("task rm", ws=False, cwd=t.ws).ok().json["removed"]["containers"] == [up["containerId"]]
+
+
+def test_task_gc_missing_worktree(t):
+    (first, second), ups = up_both(t, lambda: image_case(t, mounts=["source=cache,target=/cache,type=volume"]))
+    own = own_docker(t)
+    gone, kept = [up.json["taskId"] for up in ups]
+    shutil.rmtree(first)
+    before = resources(t, gone)
+    expected = [{"taskId": gone, "name": ups[0].json["name"], "reason": "worktree-gone"}]
+    result = t.cli("task gc", "--dry-run", *own, ws=False).ok().json
+    assert result == {"outcome": "success", "dryRun": True, "removed": expected}, result
+    assert resources(t, gone) == before
+    result = t.cli("task gc", *own, ws=False).ok().json
+    assert result == {"outcome": "success", "dryRun": False, "removed": expected}, result
+    assert resources(t, gone) == set() and status(t, ups[1].json["containerId"]) == "running"
+    t.cli("task pause", ws=second).ok()
+    assert t.cli("task gc", *own, ws=False).ok().json["removed"] == []
+    invalid = t.cli("task gc", "--stopped-days", "x", *own, ws=False)
+    assert invalid.code == 1 and "stopped-days" in invalid.err, invalid.err
+    result = t.cli("task gc", "--stopped-days", "0", *own, ws=False).ok().json
+    assert [(r["taskId"], r["reason"]) for r in result["removed"]] == [(kept, "stopped")], result
+    assert resources(t, kept) == set()
+
+
+def test_task_shared_compose_volume_survives(t):
+    shared = f"dcforge-x-{t.name}-shared"
+    (first, second), ups = up_both(t, lambda: compose_case(
+        t, db={"volumes": ["cache:/cache"]}, top={"volumes": {"cache": {"name": shared}}},
+        customizations={"dcforge": {"sharedVolumes": [shared]}}))
+    own = own_docker(t)
+
+    def in_db(up, *command):
+        return t.docker("exec", service_container(t, up, "db")["Id"], *command)
+
+    in_db(ups[0], "touch", "/cache/v")
+    assert in_db(ups[1], "ls", "/cache") == "v"
+    assert not json.loads(t.docker("volume", "inspect", shared))[0]["Labels"]
+    t.cli("task rm", ws=first).ok()
+    assert shared in volumes(t)
+    shutil.rmtree(second)
+    removed = t.cli("task gc", *own, ws=False).ok().json["removed"]
+    assert [r["taskId"] for r in removed] == [ups[1].json["taskId"]], removed
+    assert shared in volumes(t)
+
+
+def test_task_rm_anonymous_volumes(t):
+    compose_case(t, db={"volumes": ["/anon"]})
+    up = t.cli("task up").ok()
+    (mount,) = service_container(t, up, "db")["Mounts"]
+    assert mount["Name"] in volumes(t)
+    t.cli("task rm").ok()
+    assert mount["Name"] not in volumes(t)

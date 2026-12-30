@@ -60,6 +60,19 @@ pub struct PortMapping {
     pub host_port: u16,
 }
 
+impl std::fmt::Display for PortMapping {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        if let Some(service) = &self.service {
+            write!(f, "{service}:")?;
+        }
+        write!(f, "{}", self.container_port)?;
+        if self.protocol != "tcp" {
+            write!(f, "/{}", self.protocol)?;
+        }
+        write!(f, "->{}:{}", self.host_ip, self.host_port)
+    }
+}
+
 /// The published ports of running containers.
 pub fn mappings(containers: &[Value]) -> Vec<PortMapping> {
     let mut found = Vec::new();

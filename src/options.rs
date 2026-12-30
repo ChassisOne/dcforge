@@ -969,6 +969,12 @@ impl Args {
             .collect()
     }
 
+    /// Whether the option was given, but without a value. Otherwise it counts as not given.
+    pub fn is_empty(&self, name: &str) -> bool {
+        let values = self.matches.try_get_many::<String>(name).ok().flatten();
+        values.is_some_and(|v| v.len() > 0) && self.values(name).is_empty()
+    }
+
     pub fn bool(&self, name: &str) -> bool {
         self.values(name).last().is_some_and(|v| *v == "true")
     }
