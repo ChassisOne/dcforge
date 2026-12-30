@@ -33,7 +33,13 @@ fn bash() -> String {
         }
     }
     let (program, name) = (program(), program().replace('-', "_"));
-    let (all, features, templates) = (names(""), names("features "), names("templates "));
+    let all = names("");
+    let groups = options::GROUPS.join("|");
+    let mut subcommands = String::new();
+    for group in options::GROUPS {
+        let names = names(&format!("{group} "));
+        subcommands += &format!("      '{group} ') words='{names}' ;;\n");
+    }
     format!(
         r#"_{name}() {{
   local current=${{COMP_WORDS[COMP_CWORD]}} previous=${{COMP_WORDS[COMP_CWORD-1]}}
@@ -45,7 +51,7 @@ fn bash() -> String {
     esac
     [ -n "$group" ] && command=$group$word && break
     case $word in
-    features|templates) group="$word " ;;
+    {groups}) group="$word " ;;
     *) case " {all} " in
       *" $word "*) command=$word; break ;;
       esac ;;
@@ -58,9 +64,7 @@ fn bash() -> String {
   if [ -z "$words" ]; then
     case $command in
     '') case $group in
-      'features ') words='{features}' ;;
-      'templates ') words='{templates}' ;;
-      *) words='{all} --help --version' ;;
+{subcommands}      *) words='{all} --help --version' ;;
       esac ;;
 {options}    esac
   fi
@@ -83,7 +87,11 @@ fn fish() -> String {
                     "complete -c {program} -n __fish_use_subcommand -a {} -d '{about}'\n",
                     command.name
                 );
-                format!("__fish_seen_subcommand_from {}; and not __fish_seen_subcommand_from features templates", command.name)
+                format!(
+                    "__fish_seen_subcommand_from {}; and not __fish_seen_subcommand_from {}",
+                    command.name,
+                    options::GROUPS.join(" ")
+                )
             }
             Some((group, name)) => {
                 let seen = format!("__fish_seen_subcommand_from {group}");
@@ -102,7 +110,7 @@ fn fish() -> String {
                 &format!("complete -c {program} -n '{condition}' -l {name} -d '{help}'{values}\n");
         }
     }
-    for group in ["features", "templates"] {
+    for group in options::GROUPS {
         script += &format!(
             "complete -c {program} -n __fish_use_subcommand -a {group} -d 'Commands for {group}'\n"
         );
@@ -155,6 +163,9 @@ mod tests {
             ["--build-no-cache"]
         );
         assert_eq!(complete(&["up", "--log-format", ""]), ["text", "json"]);
+        assert_eq!(complete(&["tas"]), ["task"]);
+        assert_eq!(complete(&["task", "res"]), ["resume"]);
+        assert_eq!(complete(&["task", "gc", "--dry"]), ["--dry-run"]);
         assert_eq!(complete(&["down", "--build-n"]), [""]);
     }
 

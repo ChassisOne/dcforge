@@ -145,7 +145,11 @@ pub fn folder_image_name(docker: &Docker) -> String {
     let cwd = &docker.cwd;
     let hash = Sha256::digest(cwd.as_bytes());
     let hash: Vec<_> = hash.iter().map(|b| format!("{b:02x}")).collect();
-    to_image_name(&format!("vsc-{}-{}", paths::basename(cwd), hash.concat()))
+    let name = to_image_name(&format!("vsc-{}-{}", paths::basename(cwd), hash.concat()));
+    match &docker.task {
+        Some(task) => format!("{name}-{task}"),
+        None => name,
+    }
 }
 
 /// What an image is based on.
@@ -282,7 +286,13 @@ impl<'a> Builder<'a> {
             .or(base.service_user.as_deref())
             .unwrap_or(&base.user);
         let remote_user = find_user("remoteUser").unwrap_or(container_user);
+        // Others can build at the same time.
+        let content_image = match &self.docker.task {
+            Some(task) => format!("{CONTENT_IMAGE}-{task}"),
+            None => CONTENT_IMAGE.to_owned(),
+        };
         let layers = Layers {
+            content_image: &content_image,
             features: &sets,
             container_user,
             remote_user,
@@ -334,15 +344,11 @@ impl<'a> Builder<'a> {
             let content = "\n\tFROM scratch\n\tCOPY . /tmp/build-features/\n\t";
             std::fs::write(&dockerfile, content)?;
             let dockerfile = dockerfile.to_string_lossy();
-            let args = [
-                "build",
-                "-t",
-                CONTENT_IMAGE,
-                "-f",
-                &dockerfile,
-                &folder_path,
-            ];
-            self.docker.show(&args)?;
+            let mut args = Args::default();
+            args.add(&["build", "-t", &content_image, "-f", &dockerfile]);
+            args.add_all("--label", &self.docker.image_labels());
+            args.add(&[&folder_path]);
+            self.docker.show(&args.0)?;
         }
         Ok(Extension {
             prefix: format!("{directive}\nARG _DEV_CONTAINERS_BASE_IMAGE=scratch\n"),
@@ -350,7 +356,7 @@ impl<'a> Builder<'a> {
             build_args: vec![
                 base_arg,
                 format!("_DEV_CONTAINERS_IMAGE_USER={}", base.user),
-                format!("_DEV_CONTAINERS_FEATURE_CONTENT_SOURCE={CONTENT_IMAGE}"),
+                format!("_DEV_CONTAINERS_FEATURE_CONTENT_SOURCE={content_image}"),
             ],
             build_context,
             security_options,
@@ -430,6 +436,7 @@ impl<'a> Builder<'a> {
         args.add(&["-f", &dockerfile.to_string_lossy()]);
         args.add_all("-t", &names);
         args.add_all("--label", &self.options.labels);
+        args.add_all("--label", &self.docker.image_labels());
         let context = format!("{}/empty-folder", paths::create_cache_folder()?);
         std::fs::create_dir_all(&context)?;
         args.add(&[&context]);
@@ -482,7 +489,9 @@ impl<'a> Builder<'a> {
         self.check_buildkit_options()?;
 
         let names = if names.is_empty() {
-            let image = get_str(config, "image").map(str::to_owned);
+            // Other tasks have the same configuration.
+            let image = get_str(config, "image").filter(|_| self.docker.task.is_none());
+            let image = image.map(str::to_owned);
             vec![image.unwrap_or_else(|| folder_image_name(self.docker))]
         } else {
             names.to_vec()
@@ -514,6 +523,7 @@ impl<'a> Builder<'a> {
         args.add_all("--build-context", extension.build_context.as_slice());
         args.add_all("--build-arg", &extension.build_args);
         args.add_all("--security-opt", &extension.security_options);
+        args.add_all("--label", &self.docker.image_labels());
         args.add(&[&context]);
         self.docker
             .show(&args.0)

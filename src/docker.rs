@@ -33,9 +33,18 @@ pub struct Docker {
     pub compose: OnceLock<ComposeCli>,
     /// Whether the CLI is Podman's once it has been looked up.
     pub podman: OnceLock<bool>,
+    /// The ID of the task that images are built for, which they then have in their names.
+    pub task: Option<String>,
 }
 
 impl Docker {
+    /// The label for images of a task. Containers inherit it, so it does not say that they belong
+    /// to the task.
+    pub fn image_labels(&self) -> Vec<String> {
+        let label = |id: &String| format!("{}={id}", crate::task::TASK_LABEL);
+        self.task.iter().map(label).collect()
+    }
+
     pub fn command(&self) -> Command {
         self.program(&self.path, &self.args)
     }

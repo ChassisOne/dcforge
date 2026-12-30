@@ -12,7 +12,7 @@ use crate::{
     build, collection, completion, exec, feature_commands, feature_test, hint, oci, paths,
     port_forward, process,
 };
-use crate::{read_configuration, stop, templates, up, user_commands};
+use crate::{read_configuration, stop, task, templates, up, user_commands};
 use crate::{NAME, UPSTREAM_VERSION};
 use serde_json::{json, Value};
 use std::io::Write;
@@ -31,7 +31,7 @@ fn log_header(log: &Log) {
 }
 
 /// The message and the output of the command that failed if it has not been shown.
-fn log_error(log: &Log, e: &Error) {
+pub(crate) fn log_error(log: &Log, e: &Error) {
     let output = if e.output_shown {
         ""
     } else {
@@ -45,7 +45,7 @@ fn log_error(log: &Log, e: &Error) {
 }
 
 /// The start of the log of commands that use a configuration.
-fn log_start(log: &Log, location: &Location) {
+pub(crate) fn log_start(log: &Log, location: &Location) {
     log_header(log);
     if let Some(warning) = location.syntax_warning() {
         log.write(&warning, Level::Warning);
@@ -53,7 +53,7 @@ fn log_start(log: &Log, location: &Location) {
 }
 
 /// A JSON object without the missing values.
-fn result(entries: Vec<(&str, Option<Value>)>) -> Value {
+pub(crate) fn result(entries: Vec<(&str, Option<Value>)>) -> Value {
     entries
         .into_iter()
         .filter_map(|(k, v)| Some((k.to_owned(), v?)))
@@ -61,14 +61,14 @@ fn result(entries: Vec<(&str, Option<Value>)>) -> Value {
         .into()
 }
 
-fn print_result(value: &Value) -> bool {
+pub(crate) fn print_result(value: &Value) -> bool {
     let mut stdout = std::io::stdout().lock();
     writeln!(stdout, "{}", stringify(value))
         .and_then(|()| stdout.flush())
         .is_ok()
 }
 
-fn exit_code(success: bool) -> ExitCode {
+pub(crate) fn exit_code(success: bool) -> ExitCode {
     if success {
         ExitCode::SUCCESS
     } else {
@@ -98,7 +98,7 @@ fn read_secrets(args: &Args) -> Result<Obj> {
     file.map_or(Ok(Obj::new()), |f| up::read_secrets(&f))
 }
 
-fn up_options(args: &Args, location: Location, secrets: Obj) -> up::Options {
+pub(crate) fn up_options(args: &Args, location: Location, secrets: Obj) -> up::Options {
     up::Options {
         location,
         id_labels: args.id_labels(),
@@ -117,6 +117,7 @@ fn up_options(args: &Args, location: Location, secrets: Obj) -> up::Options {
         build: args.build_options("build-no-cache"),
         container: args.container_options(),
         lifecycle: args.lifecycle_options(secrets),
+        task: None,
     }
 }
 
@@ -268,7 +269,7 @@ fn run_read_configuration(args: &Args) -> Result<ExitCode> {
 }
 
 /// Logs an error of a command without a result for it.
-fn fail(log: &Log, e: &Error) -> ExitCode {
+pub(crate) fn fail(log: &Log, e: &Error) -> ExitCode {
     log_error(log, e);
     ExitCode::FAILURE
 }
@@ -670,6 +671,7 @@ pub fn main(args: Vec<String>) -> ExitCode {
             None => return usage_error(command.name, "The shell must be bash, zsh or fish."),
         },
         "port-forward" => Ok(run_port_forward(&args, positionals)),
+        name if name.starts_with("task ") => Ok(task::cli::run(&args, positionals)),
         _ => Ok(run_exec(&args, positionals)),
     };
     result.unwrap_or_else(|e| {

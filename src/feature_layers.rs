@@ -22,6 +22,8 @@ pub struct Layers<'a> {
     pub remote_user: &'a str,
     /// Whether the Features are in a build context, not in an image.
     pub use_build_context: bool,
+    /// The image with the Features if they are not in a build context.
+    pub content_image: &'a str,
     /// Available to the install scripts in /run/secrets.
     pub secrets: &'a [Secret],
     /// The `LABEL` instruction with the metadata.
@@ -35,7 +37,7 @@ impl Layers<'_> {
         let content_stage = if self.use_build_context {
             String::new()
         } else {
-            format!("FROM {CONTENT_IMAGE} as {CONTENT_STAGE}")
+            format!("FROM {} as {CONTENT_STAGE}", self.content_image)
         };
         let builtin_env = self.source(BUILTIN_ENV);
         let layers = self.layers();

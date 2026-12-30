@@ -107,6 +107,8 @@ pub struct Project<'a> {
     config: &'a Config,
     files: Vec<String>,
     env_files: Vec<String>,
+    /// The name if it does not come from the configuration.
+    given_name: Option<&'a str>,
     /// The output of `docker compose config`.
     resolved: Obj,
 }
@@ -209,6 +211,15 @@ fn project_name(
     to_name(paths::basename(folder))
 }
 
+/// The project name in a Compose file, which can have tags that the parser does not know.
+fn name_in_file(text: &str) -> Option<String> {
+    if let Ok(content) = yaml::parse(text) {
+        return content["name"].as_str().map(str::to_owned);
+    }
+    let regex = Regex::new(r#"(?mR)^name:[ \t]+["']?([^"'#\s]+)"#).expect("valid pattern");
+    regex.captures(text).map(|c| c[1].to_owned())
+}
+
 /// How the image of a service is built.
 struct BuildInfo {
     dockerfile: String,
@@ -238,6 +249,15 @@ fn build_info(service: &Obj, files: &[String]) -> Option<BuildInfo> {
 
 impl<'a> Project<'a> {
     pub fn read(docker: &'a Docker, config: &'a Config) -> Result<Self> {
+        Self::read_as(docker, config, None)
+    }
+
+    /// With the name of the project if it does not come from the configuration.
+    pub fn read_as(
+        docker: &'a Docker,
+        config: &'a Config,
+        given_name: Option<&'a str>,
+    ) -> Result<Self> {
         let files = compose_files(config, docker)?;
         let env_file = format!("{}/.env", docker.cwd);
         let has_no_files =
@@ -253,6 +273,7 @@ impl<'a> Project<'a> {
             config,
             files,
             env_files,
+            given_name,
             resolved: Obj::new(),
         };
         project.resolved = project.resolve().map_err(|e| {
@@ -282,7 +303,10 @@ impl<'a> Project<'a> {
     }
 
     fn resolve_with(&self, profiles: &[&str]) -> Result<Obj> {
-        let mut args = self.files();
+        let mut args = self
+            .given_name
+            .map_or_else(Vec::new, |n| global_args(n, &[]));
+        args.extend(self.files());
         args.extend(profiles.iter().map(|p| p.to_string()));
         args.push("config".into());
         let run = |env: &[(&str, &str)]| {
@@ -317,6 +341,9 @@ impl<'a> Project<'a> {
     }
 
     pub fn name(&self, workspace_root: &str) -> Result<String> {
+        if let Some(name) = self.given_name {
+            return Ok(name.to_owned());
+        }
         // 1.21.0 allowed hyphens and underscores.
         let is_new =
             self.is_podman_compose()? || !self.docker.compose()?.is_older_than(&[1, 21, 0]);
@@ -326,7 +353,7 @@ impl<'a> Project<'a> {
     /// The name that the official CLI uses with podman-compose, if it is another one.
     /// https://github.com/devcontainers/cli/issues/1017
     pub fn official_name(&self, workspace_root: &str) -> Result<Option<String>> {
-        if !self.is_podman_compose()? {
+        if self.given_name.is_some() || !self.is_podman_compose()? {
             return Ok(None);
         }
         let name = self.name_for(workspace_root, false)?;
@@ -337,12 +364,31 @@ impl<'a> Project<'a> {
         Ok(self.docker.compose()?.is_podman_compose)
     }
 
-    fn name_for(&self, workspace_root: &str, is_new: bool) -> Result<String> {
+    fn name_variables(&self) -> Result<[Option<String>; 2]> {
         const VARIABLE: &str = "COMPOSE_PROJECT_NAME";
-        let variables = [
+        Ok([
             std::env::var(VARIABLE).ok(),
             read_env_files(self.docker, VARIABLE)?,
-        ];
+        ])
+    }
+
+    /// The name from the configuration when another one is given, and whether it was chosen and
+    /// does not only come from a folder.
+    pub fn configured_name(&self, workspace_root: &str) -> Result<(String, bool)> {
+        let variables = self.name_variables()?;
+        let in_file = |file: &String| {
+            let text = std::fs::read(file).ok()?;
+            name_in_file(&String::from_utf8_lossy(&text))
+        };
+        let in_files = self.files.iter().rev().find_map(in_file);
+        let is_chosen = in_files.is_some() || variables.iter().flatten().any(|v| !v.is_empty());
+        let resolved = in_files.as_deref();
+        let name = project_name(variables, resolved, &self.files, workspace_root, true);
+        Ok((name, is_chosen))
+    }
+
+    fn name_for(&self, workspace_root: &str, is_new: bool) -> Result<String> {
+        let variables = self.name_variables()?;
         let resolved = get_str(&self.resolved, "name");
         let files = &self.files;
         Ok(project_name(
@@ -612,6 +658,9 @@ impl Build<'_> {
                 content += &format!(
                     "      additional_contexts:\n        - dev_containers_dockerfile={folder}\n"
                 );
+            }
+            for label in docker.image_labels() {
+                content += &format!("      labels:\n        - {label}\n");
             }
             let mut add_list = |key: &str, values: &[&str]| {
                 if !values.is_empty() {
@@ -1000,6 +1049,11 @@ mod tests {
         assert_eq!(read("COMPOSE_FILE").as_deref(), Some("a.yml:b.yml"));
         assert_eq!(read("FILE"), None);
         assert_eq!(read_env_file("/nonexistent", "A").unwrap(), None);
+
+        let tagged = "services:\n  name: x\nname: 'a-b' # c\nx: !reset []\n";
+        assert_eq!(name_in_file(tagged).as_deref(), Some("a-b"));
+        assert_eq!(name_in_file("services: {}\n"), None);
+        assert_eq!(name_in_file(r#"{"name": "a"}"#).as_deref(), Some("a"));
     }
 
     // Cases from upstream's dockerComposeUtils.test.ts.

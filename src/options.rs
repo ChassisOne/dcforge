@@ -285,6 +285,19 @@ const STOP_FLAGS: &[Flag] = &[
     ),
 ];
 
+const TASK_FLAGS: &[Flag] = &[
+    COMPOSE_PATH,
+    COMPOSE_ENV_FILE,
+    COMPOSE_PROFILE,
+    WORKSPACE_FOLDER,
+    CONFIG,
+    (
+        "task",
+        Text,
+        "Task id from 'task list', instead of --workspace-folder.",
+    ),
+];
+
 const PROJECT_FOLDER: Flag = ("project-folder", Default("."), "Path to folder containing 'src' and 'test' sub-folders. This is likely the git root of the project.");
 const REGISTRY: Flag = ("registry", Default("ghcr.io"), "Name of the OCI registry.");
 
@@ -589,6 +602,71 @@ const COMMANDS: &[CommandInfo] = &[
         about: "Forward local ports to the dev container until interrupted, by default its forwardPorts",
     },
     CommandInfo {
+        name: "task up",
+        flags: &[DOCKER_FLAGS, TASK_FLAGS, COMMON],
+        positionals: NO_POSITIONALS,
+        about: "Create or start the environment of a task: a workspace folder, usually a Git worktree",
+    },
+    CommandInfo {
+        name: "task exec",
+        flags: &[DOCKER_FLAGS, TASK_FLAGS, COMMON],
+        positionals: ("<cmd> [args..]", 1, usize::MAX),
+        about: "Execute a command in the task's dev container, resuming it if necessary",
+    },
+    CommandInfo {
+        name: "task shell",
+        flags: &[DOCKER_FLAGS, TASK_FLAGS, COMMON],
+        positionals: ("[cmd] [args..]", 0, usize::MAX),
+        about: "Open a shell in the task's dev container, resuming it if necessary",
+    },
+    CommandInfo {
+        name: "task pause",
+        flags: &[DOCKER_FLAGS, TASK_FLAGS, COMMON],
+        positionals: NO_POSITIONALS,
+        about: "Stop the containers of the task",
+    },
+    CommandInfo {
+        name: "task resume",
+        flags: &[DOCKER_FLAGS, TASK_FLAGS, COMMON],
+        positionals: NO_POSITIONALS,
+        about: "Start the containers of the task again",
+    },
+    CommandInfo {
+        name: "task rm",
+        flags: &[DOCKER_FLAGS, TASK_FLAGS, COMMON],
+        positionals: NO_POSITIONALS,
+        about: "Remove the containers, volumes, networks and images of the task, but not its folder",
+    },
+    CommandInfo {
+        name: "task list",
+        flags: &[
+            DOCKER_FLAGS,
+            COMMON,
+            &[("json", Bool(false), "Print JSON instead of a table.")],
+        ],
+        positionals: NO_POSITIONALS,
+        about: "List the environments of all tasks",
+    },
+    CommandInfo {
+        name: "task gc",
+        flags: &[
+            DOCKER_FLAGS,
+            COMMON,
+            &[
+                ("dry-run", Bool(false), "Only print what would be removed."),
+                ("stopped-days", Default("7"), "Also remove environments that have been stopped for this many days."),
+            ],
+        ],
+        positionals: NO_POSITIONALS,
+        about: "Remove the environments of folders that are gone, and those stopped for long",
+    },
+    CommandInfo {
+        name: "task ports",
+        flags: &[DOCKER_FLAGS, TASK_FLAGS, COMMON],
+        positionals: NO_POSITIONALS,
+        about: "Show where the ports of the task are on this computer",
+    },
+    CommandInfo {
         name: "completion",
         flags: &[],
         positionals: ("<bash|zsh|fish>", 1, 1),
@@ -747,7 +825,7 @@ fn similar(unknown: &str, command: Option<&str>) -> Option<String> {
 }
 
 /// The groups of commands.
-const GROUPS: [&str; 2] = ["features", "templates"];
+pub const GROUPS: [&str; 3] = ["features", "templates", "task"];
 
 /// Parses like yargs, which upstream uses. The values are validated by clap later.
 pub fn parse(args: Vec<String>) -> Result<Invocation, String> {
@@ -759,7 +837,7 @@ pub fn parse(args: Vec<String>) -> Result<Invocation, String> {
     let mut args = args.into_iter().peekable();
     while let Some(arg) = args.next() {
         let command = result.command.as_deref();
-        let is_exec = matches!(command, Some("exec" | "shell"));
+        let is_exec = matches!(command, Some("exec" | "shell" | "task exec" | "task shell"));
         if arg == "--" {
             result.rest.extend(args);
             break;
@@ -1076,6 +1154,7 @@ impl Args {
             compose_profiles: self.list("compose-profile"),
             compose: OnceLock::new(),
             podman: OnceLock::new(),
+            task: None,
         }
     }
 
@@ -1221,6 +1300,28 @@ mod tests {
             parse_line("exec -- --version"),
             Ok(invocation("exec", &[], &["--version"]))
         );
+    }
+
+    #[test]
+    fn parses_task_commands() {
+        assert_eq!(
+            parse_line("task up --workspace-folder /w"),
+            Ok(invocation("task up", &["--workspace-folder=/w"], &[]))
+        );
+        for line in ["task exec -- ls -la", "task exec ls -la"] {
+            let expected = invocation("task exec", &[], &["ls", "-la"]);
+            assert_eq!(parse_line(line), Ok(expected), "{line}");
+        }
+        let shell = invocation("task shell", &["--task=1"], &["sh", "--help"]);
+        assert_eq!(parse_line("task shell --task 1 sh --help"), Ok(shell));
+        assert_eq!(
+            parse_line("task gc --dry-run"),
+            Ok(invocation("task gc", &["--dry-run=true"], &[]))
+        );
+        assert_eq!(args("task gc").text("stopped-days").as_deref(), Some("7"));
+        assert!(try_args("task exec").is_err());
+        assert_eq!(parse_line("task"), Ok(invocation("task", &[], &[])));
+        assert!(parse_line("task ip").unwrap_err().contains("Unknown"));
     }
 
     #[test]

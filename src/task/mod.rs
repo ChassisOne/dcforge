@@ -1,10 +1,13 @@
 //! Task environments: each workspace folder, usually a Git worktree, has its own dev container,
 //! Docker Compose project, ports and volumes. What belongs to a task is only known by its labels.
 
+pub mod cli;
+
 use crate::config::Location;
 use crate::docker::{CONFIG_FILE_LABEL, HOST_FOLDER_LABEL};
 use crate::error::{Error, Result};
 use crate::{paths, worktree};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::os::fd::AsRawFd;
 use std::path::Path;
@@ -65,6 +68,12 @@ pub fn repo_name(workspace: &str) -> String {
     if name.is_empty() { own } else { name }.to_owned()
 }
 
+/// Without links in its folder. The file itself can be one, and is used under this name.
+fn real_file(path: &str) -> Result<String> {
+    let folder = canonical(paths::dirname(path))?;
+    Ok(paths::resolve(&folder, paths::basename(path)))
+}
+
 fn canonical(path: &str) -> Result<String> {
     let path = std::fs::canonicalize(path).map_err(|e| Error::open(&e, path))?;
     Ok(path.to_string_lossy().into_owned())
@@ -85,13 +94,43 @@ impl Task {
             ..Default::default()
         };
         let config = location.config_path().filter(|p| Path::new(p).is_file());
-        let config = canonical(&config.ok_or_else(|| location.not_found())?)?;
+        let config = config.ok_or_else(|| location.not_found())?;
+        let inside = config.strip_prefix(&format!("{folder}/"));
+        let config = match inside {
+            Some(path) => paths::resolve(&workspace, path),
+            None if config.starts_with(&format!("{workspace}/")) => config,
+            None => real_file(&config)?,
+        };
         Ok(Task {
             id: compute_id(&workspace, &config),
             repo: repo_name(&workspace),
             worktree: paths::basename(&workspace).to_owned(),
             workspace,
             config,
+        })
+    }
+
+    pub fn location(&self) -> Location {
+        Location {
+            workspace_folder: Some(self.workspace.clone()),
+            config_file: Some(self.config.clone()),
+            mount_git_root: true,
+            mount_worktree_repository: true,
+            consistency: Some("cached".into()),
+            ..Default::default()
+        }
+    }
+
+    /// From the labels of one of its containers, also if the folder is gone.
+    pub fn from_labels(labels: &Value) -> Option<Self> {
+        let get = |name: &str| labels[name].as_str().map(str::to_owned);
+        let workspace = get(WORKSPACE_LABEL)?;
+        Some(Task {
+            id: get(TASK_LABEL)?,
+            repo: get(REPO_LABEL)?,
+            worktree: paths::basename(&workspace).to_owned(),
+            workspace,
+            config: get(CONFIG_LABEL)?,
         })
     }
 
@@ -123,6 +162,7 @@ impl Task {
         ]
     }
 
+    #[allow(dead_code)] // Used by the next commits.
     pub fn labels(&self) -> Vec<String> {
         [self.id_labels(), self.extra_labels()].concat()
     }
@@ -141,6 +181,7 @@ impl Task {
         })
     }
 
+    #[allow(dead_code)] // Used by the next commits.
     pub fn volume_prefix(&self) -> String {
         format!("dcforge-{}-", self.id)
     }
@@ -226,6 +267,14 @@ mod tests {
         let config = link.join(".devcontainer/devcontainer.json");
         let given = Task::resolve(link.to_str().unwrap(), config.to_str()).unwrap();
         assert_eq!(given, task);
+        // It can be a link itself, and paths in it are relative to that.
+        std::fs::create_dir(real.join(".devcontainer/b")).unwrap();
+        let config = real.join(".devcontainer/b/devcontainer.json");
+        std::os::unix::fs::symlink("../devcontainer.json", &config).unwrap();
+        let other = Task::resolve(real.to_str().unwrap(), config.to_str()).unwrap();
+        let expected = canonical.join(".devcontainer/b/devcontainer.json");
+        assert_eq!(other.config, expected.to_str().unwrap());
+        assert_ne!(other.id, task.id);
         let error = Task::resolve(folder.0.to_str().unwrap(), None).unwrap_err();
         assert!(error.message.contains("not found"), "{error}");
     }

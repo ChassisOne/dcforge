@@ -16,6 +16,8 @@ pub enum Mode {
     /// Fail if it isn't up to date.
     Frozen,
     Ignore,
+    /// Use it, but leave it as it is.
+    ReadOnly,
 }
 
 /// Its path for the configuration file.
@@ -116,8 +118,12 @@ pub fn to_text(lockfile: &Value) -> String {
     stringify_pretty(lockfile, 2) + "\n"
 }
 
-/// Writes the lockfile if something else than its formatting changed.
-pub fn write(config_path: &str, lockfile: &Value, frozen: bool) -> Result<()> {
+/// Writes the lockfile if something else than its formatting changed, and if the mode allows that.
+pub fn write(config_path: &str, lockfile: &Value, mode: Mode) -> Result<()> {
+    if matches!(mode, Mode::Ignore | Mode::ReadOnly) {
+        return Ok(());
+    }
+    let frozen = mode == Mode::Frozen;
     let path = path(config_path);
     let old = read_if_exists(&path)?;
     if frozen && old.is_none() {
@@ -137,6 +143,7 @@ pub fn write(config_path: &str, lockfile: &Value, frozen: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     #[test]
     fn names() {
@@ -156,10 +163,12 @@ mod tests {
 
         assert!(Lockfile::read(config).unwrap().is_none());
         assert_eq!(
-            message(write(config, &lockfile, true)),
+            message(write(config, &lockfile, Mode::Frozen)),
             "Lockfile does not exist."
         );
-        write(config, &lockfile, false).unwrap();
+        write(config, &lockfile, Mode::ReadOnly).unwrap();
+        assert!(Lockfile::read(config).unwrap().is_none() && !Path::new(&file).exists());
+        write(config, &lockfile, Mode::Update).unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), to_text(&lockfile));
         let read = Lockfile::read(config).unwrap().unwrap();
         assert_eq!(read.integrity("a").unwrap(), Some("sha256:1"));
@@ -167,16 +176,21 @@ mod tests {
 
         // Other formatting is kept.
         std::fs::write(&file, lockfile.to_string()).unwrap();
-        write(config, &lockfile, true).unwrap();
-        write(config, &lockfile, false).unwrap();
+        write(config, &lockfile, Mode::Frozen).unwrap();
+        write(config, &lockfile, Mode::Update).unwrap();
         assert_eq!(
             std::fs::read_to_string(&file).unwrap(),
             lockfile.to_string()
         );
 
         let other = json!({"features": {}});
+        write(config, &other, Mode::ReadOnly).unwrap();
         assert_eq!(
-            message(write(config, &other, true)),
+            std::fs::read_to_string(&file).unwrap(),
+            lockfile.to_string()
+        );
+        assert_eq!(
+            message(write(config, &other, Mode::Frozen)),
             "Lockfile does not match."
         );
         std::fs::write(&file, "").unwrap();

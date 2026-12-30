@@ -872,7 +872,7 @@ pub fn resolve(
             additional.contains_key(id) && !configured.is_some_and(|c| c.contains_key(id))
         };
         let content = lockfile::generate(&sets, is_additional);
-        lockfile::write(path, &content, lockfile_mode == lockfile::Mode::Frozen)?;
+        lockfile::write(path, &content, lockfile_mode)?;
     }
     let config = FeaturesConfig { sets, folder };
     log.write(&stringify_pretty(&config.to_json(), 2), Level::Trace);

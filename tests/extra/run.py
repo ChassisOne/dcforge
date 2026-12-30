@@ -60,6 +60,7 @@ class Case:
         self.podman = "podman" in self.sh(options.docker_path, "-v").out.lower()
         self.folder = os.path.join(ROOT, f"dcforge-x-{self.name}")
         self.ws = os.path.join(self.folder, f"x-{self.name}")  # Compose projects are named after it.
+        self.workspaces = []  # Others that the test uses.
         self.env = dict(os.environ)
         self.base = ("localhost/" if self.podman else "") + BASE
 
@@ -142,7 +143,7 @@ class Case:
 
     def name_in(self, image):
         """Whether an image belongs to this test: its name has the hash of a folder, or the test's name."""
-        folders = [self.ws] + [os.path.join(self.folder, d) for d in ["tree", "tree/sub", "main", "main/.agents/tree"]]
+        folders = [self.ws, *self.workspaces] + [os.path.join(self.folder, d) for d in ["tree", "tree/sub", "main", "main/.agents/tree"]]
         hashes = [hashlib.sha256(f.encode()).hexdigest() for f in folders]
         name = rf"(^|/)((dcforge-)?x-{self.name}([_:]|-app)|dcforge-test/ports:{self.name}$)"
         return any(h in image for h in hashes) or re.search(name, image)

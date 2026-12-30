@@ -12,6 +12,7 @@ use crate::log::{Level, Log};
 use crate::metadata::{self, Metadata};
 use crate::process::read_chunks;
 use crate::subst::Context;
+use crate::task::Task;
 use crate::{compose, lifecycle, oci, paths, stop, worktree};
 use serde_json::{json, Value};
 use std::cell::OnceCell;
@@ -32,6 +33,8 @@ pub struct Options {
     pub build: build::Options,
     pub container: container::Options,
     pub lifecycle: lifecycle::Options,
+    /// The task if the environment is that of one.
+    pub task: Option<Task>,
 }
 
 pub struct Success {
@@ -181,7 +184,9 @@ impl Up<'_> {
 
     /// Finds or starts the container of the service with Docker Compose.
     fn open_compose(&mut self, workspace_root: &str) -> Result<Success> {
-        let project = compose::Project::read(self.docker, self.config)?;
+        let task = self.options.task.as_ref();
+        let task_project = task.map(Task::compose_project);
+        let project = compose::Project::read_as(self.docker, self.config, task_project.as_deref())?;
         let mut name = project.name(workspace_root)?;
         let mut labels = project.labels(&name);
         self.container = self.docker.find_container(&labels)?;
@@ -193,6 +198,16 @@ impl Up<'_> {
                     (name, labels) = (official, official_labels);
                 }
             }
+        }
+        if task.is_some() && self.container.is_none() {
+            let (old, is_chosen) = project.configured_name(workspace_root)?;
+            let text = format!("Task mode uses the Compose project name '{name}' instead of '{old}', so that tasks do not share one.");
+            let level = if is_chosen {
+                Level::Warning
+            } else {
+                Level::Info
+            };
+            self.log().write(&text, level);
         }
         let of_project = [format!("{}={name}", compose::PROJECT_LABEL)];
         let is_new = self.container.is_none() && self.docker.containers(&of_project)?.is_empty();
@@ -312,6 +327,7 @@ impl Up<'_> {
             image.clone()
         };
         let mut labels = self.id_labels.to_vec();
+        labels.extend(self.task_labels());
         if let Some(label) = &built.label {
             labels.push(format!("{}={label}", metadata::LABEL));
         }
@@ -499,6 +515,9 @@ impl Up<'_> {
         ] {
             args.extend(["--build-arg".into(), arg]);
         }
+        for label in self.docker.image_labels() {
+            args.extend(["--label".into(), label]);
+        }
         args.push(empty.to_string_lossy().into());
         self.docker.capture(&args)?;
         Ok(fixed_name)
@@ -565,7 +584,7 @@ impl Up<'_> {
                 add(&["--mount", &mount.arg()]);
             }
         }
-        for label in self.id_labels {
+        for label in self.id_labels.iter().chain(&self.task_labels()) {
             add(&["-l", label]);
         }
         for (key, value) in merged
@@ -635,6 +654,12 @@ impl Up<'_> {
             }
         }
         args
+    }
+
+    /// The labels of a task's containers besides those that identify the dev container.
+    fn task_labels(&self) -> Vec<String> {
+        let task = self.options.task.as_ref();
+        task.map(Task::extra_labels).unwrap_or_default()
     }
 
     /// The workspace folder if the repository of a Git worktree should be mounted.
