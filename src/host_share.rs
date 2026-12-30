@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 pub const DOCKER_DESKTOP_FOLDERS: &[&str] =
     &["/Users", "/Volumes", "/private", "/tmp", "/var/folders"];
 
+const DOCKER_DESKTOP: &str = "Docker Desktop";
+
 /// The virtual machine of a Docker host, and the folders that it has.
 struct Machine {
     name: &'static str,
@@ -44,7 +46,7 @@ fn machine(docker: &Docker) -> Option<Machine> {
 fn docker_desktop() -> Machine {
     let folders = DOCKER_DESKTOP_FOLDERS.iter().map(|f| f.to_string());
     Machine {
-        name: "Docker Desktop",
+        name: DOCKER_DESKTOP,
         folders: folders.collect(),
     }
 }
@@ -93,13 +95,15 @@ pub fn check_workspace(path: &str, docker: &Docker) -> Result<()> {
     if !cfg!(target_os = "macos") {
         return Ok(());
     }
-    match machine(docker) {
-        Some(machine) if !is_shared(path, &machine.folders) => {
-            let (name, folders) = (machine.name, machine.folders.join(", "));
-            Err(Error::described(format!("The workspace folder {path} is not shared with Docker's virtual machine ({name}), so containers can't mount it. Move it into one of: {folders}, or add it to the VM's shared folders.")))
-        }
-        _ => Ok(()),
-    }
+    let problem = machine(docker).and_then(|machine| problem(path, &machine));
+    problem.map_or(Ok(()), |text| Err(Error::described(text)))
+}
+
+fn problem(path: &str, machine: &Machine) -> Option<String> {
+    let (name, folders) = (machine.name, machine.folders.join(", "));
+    // Docker Desktop has more folders if its settings say so, and explains itself if it fails.
+    let is_known = name != DOCKER_DESKTOP;
+    (is_known && !is_shared(path, &machine.folders)).then(|| format!("The workspace folder {path} is not shared with Docker's virtual machine ({name}), so containers can't mount it. Move it into one of: {folders}, or add it to the VM's shared folders."))
 }
 
 #[cfg(test)]
@@ -138,6 +142,18 @@ mod tests {
             Some(expected)
         );
         assert_eq!(file("tcp://127.0.0.1:2375"), None);
+    }
+
+    #[test]
+    fn docker_desktop_can_share_more() {
+        // Its settings can have other folders, which only it knows.
+        assert_eq!(problem("/opt/x", &docker_desktop()), None);
+        let machine = Machine {
+            name: "colima",
+            folders: owned(&["/Users/u"]),
+        };
+        assert!(problem("/opt/x", &machine).unwrap().contains("not shared"));
+        assert_eq!(problem("/Users/u/x", &machine), None);
     }
 
     #[test]

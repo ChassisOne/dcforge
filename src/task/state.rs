@@ -17,6 +17,8 @@ pub enum Status {
     Partial,
     /// Nothing ever started.
     Created,
+    /// There are only volumes or networks.
+    Incomplete,
 }
 
 impl Status {
@@ -26,6 +28,7 @@ impl Status {
             Status::Paused => "paused",
             Status::Partial => "partial",
             Status::Created => "created",
+            Status::Incomplete => "incomplete",
         }
     }
 }
@@ -49,18 +52,67 @@ fn label<'a>(container: &'a Value, name: &str) -> Option<&'a str> {
     label.filter(|l| !l.is_empty())
 }
 
-/// All tasks that have containers, latest first.
+/// All tasks, latest first, and then those that have no containers.
 pub fn list(docker: &Docker) -> Result<Vec<TaskState>> {
-    // Containers from the images of a task also have its ID, but not the other label.
-    let labels = [TASK_LABEL.to_owned(), WORKSPACE_LABEL.to_owned()];
     const ATTEMPTS: u32 = 3;
     for _ in 1..ATTEMPTS {
-        // Others can remove containers at any time, which then can't be inspected.
-        if let Ok(containers) = docker.containers(&labels) {
-            return Ok(group(containers));
+        // Others can remove something at any time, which then can't be inspected.
+        if let Ok(tasks) = find(docker) {
+            return Ok(tasks);
         }
     }
-    docker.containers(&labels).map(group)
+    find(docker)
+}
+
+fn find(docker: &Docker) -> Result<Vec<TaskState>> {
+    // Containers from the images of a task also have its ID, but not the other label.
+    let labels = [TASK_LABEL.to_owned(), WORKSPACE_LABEL.to_owned()];
+    let mut tasks = group(docker.containers(&labels)?);
+    let filters = labels.map(|l| format!("label={l}"));
+    let mut others = Vec::new();
+    for kind in ["volume", "network"] {
+        let list = [kind, "ls", "--filter", &filters[0], "--filter", &filters[1]];
+        let names = docker.capture(&[&list[..], &["--format", "{{.Name}}"]].concat())?;
+        let names: Vec<_> = names.lines().filter(|n| !n.is_empty()).collect();
+        if !names.is_empty() {
+            let details = docker.capture(&[&[kind, "inspect"], &names[..]].concat())?;
+            let details: Vec<Value> = serde_json::from_str(&details)
+                .map_err(|e| Error::new(format!("Unexpected output of Docker: {e}")))?;
+            others.extend(details);
+        }
+    }
+    add_incomplete(&mut tasks, &others);
+    Ok(tasks)
+}
+
+/// Adds the tasks that only volumes or networks are left of.
+fn add_incomplete(tasks: &mut Vec<TaskState>, others: &[Value]) {
+    let known = tasks.len();
+    for other in others {
+        // Podman has other names for these entries.
+        let get = |names: [&str; 2]| names.map(|n| &other[n]).into_iter().find(|v| !v.is_null());
+        let Some(task) = get(["Labels", "labels"]).and_then(Task::from_labels) else {
+            continue;
+        };
+        let created = get(["CreatedAt", "Created"]).or_else(|| other.get("created"));
+        let created = created.and_then(Value::as_str).unwrap_or("").to_owned();
+        match tasks.iter_mut().position(|t| t.id == task.id) {
+            Some(i) if i < known => {}
+            Some(i) => tasks[i].created = created.min(std::mem::take(&mut tasks[i].created)),
+            None => tasks.push(TaskState {
+                name: task.name(),
+                workspace_exists: folder_exists(&task.workspace),
+                compose_project: None,
+                created,
+                stopped_since: None,
+                status: Status::Incomplete,
+                containers: Vec::new(),
+                id: task.id,
+                workspace: task.workspace,
+                config: task.config,
+            }),
+        }
+    }
 }
 
 fn group(containers: Vec<Value>) -> Vec<TaskState> {
@@ -121,7 +173,7 @@ fn stopped_since(status: Status, containers: &[Value]) -> Option<u64> {
 }
 
 /// The seconds since 1970 of a time like `2026-12-30T10:00:00.123Z`, if it is after that.
-fn parse_time(text: &str) -> Option<u64> {
+pub fn parse_time(text: &str) -> Option<u64> {
     let number = |range: std::ops::Range<usize>| text.get(range)?.parse::<i64>().ok();
     let (year, month, day) = (number(0..4)?, number(5..7)?, number(8..10)?);
     let time = number(11..13)? * 3600 + number(14..16)? * 60 + number(17..19)?;
@@ -398,6 +450,39 @@ mod tests {
             (&tasks[1].compose_project, tasks[1].stopped_since),
             (&None, None)
         );
+    }
+
+    #[test]
+    fn finds_tasks_without_containers() {
+        let labels = |id: &str| {
+            json!({"dev.dcforge.task": id, "dev.dcforge.task.workspace": format!("/none-{id}/w"),
+                "dev.dcforge.task.config": "/c", "dev.dcforge.task.repo": "r"})
+        };
+        let mut tasks = vec![task("a", Status::Paused, Some(1), true)];
+        let others = [
+            json!({"Labels": labels("a"), "CreatedAt": "2026-12-01"}),
+            json!({"Labels": labels("b"), "CreatedAt": "2026-12-03"}),
+            json!({"labels": labels("b"), "created": "2026-12-02"}),
+            json!({"Labels": null}),
+        ];
+        add_incomplete(&mut tasks, &others);
+        let short: Vec<_> = tasks
+            .iter()
+            .map(|t| (&*t.id, t.status, &*t.created))
+            .collect();
+        assert_eq!(
+            short,
+            [
+                ("a", Status::Paused, ""),
+                ("b", Status::Incomplete, "2026-12-02")
+            ]
+        );
+        assert_eq!(tasks[0].stopped_since, Some(NOW - 86460));
+        // Only if the folder is gone.
+        tasks[1].workspace_exists = true;
+        assert!(pick(&tasks[1..], 0).is_empty());
+        tasks[1].workspace_exists = false;
+        assert_eq!(pick(&tasks[1..], 0).len(), 1);
     }
 
     #[test]

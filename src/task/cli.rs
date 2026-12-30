@@ -12,7 +12,7 @@ use crate::error::{Error, Result};
 use crate::js::Obj;
 use crate::log::{Level, Log};
 use crate::options::Args;
-use crate::{container, exec, host_share, lockfile, oci, paths, process, stop, up};
+use crate::{container, exec, host_share, lockfile, oci, paths, process, stop, up, worktree};
 use serde_json::{json, Value};
 use std::io::Write;
 use std::process::ExitCode;
@@ -134,10 +134,27 @@ fn run_up(args: &Args, must_exist: bool) -> ExitCode {
             dev_container(&task, &docker)?;
         }
         let up = task_up(&task, args, &docker, &args.oci(&docker.log)?)?;
+        warn_about_replaced(&task, &dev_container(&task, &docker)?, &docker.log);
         let ports = ports(&task, &docker)?;
         Ok(up_entries(&task, up, ports))
     });
     print(&log, outcome)
+}
+
+/// The container only gets its mounts back when it starts, which would end what runs in it.
+fn warn_about_replaced(task: &Task, container: &Value, log: &Log) {
+    let started = container["State"]["StartedAt"].as_str();
+    let Some(started) = started.and_then(state::parse_time) else {
+        return;
+    };
+    let replaced = worktree::replaced(&task.workspace, &container["Mounts"], started);
+    if !replaced.is_empty() {
+        let text = format!(
+            "Git on this computer replaced {} after the environment started, so it is not read-only in the container anymore. 'dcforge task pause' and then 'dcforge task resume' protect it again.",
+            replaced.join(", ")
+        );
+        log.write(&text, Level::Warning);
+    }
 }
 
 /// Where the ports of all containers of the task are.
@@ -200,6 +217,7 @@ fn running(task: &Task, args: &Args, docker: &Docker) -> Result<Value> {
     let is_running = |c: &Value| c["State"]["Status"] == "running";
     let container = dev_container(task, docker)?;
     if is_running(&container) {
+        warn_about_replaced(task, &container, &docker.log);
         return Ok(container);
     }
     // Lifecycle commands could read the input of the command, unless somebody types it.

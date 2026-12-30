@@ -551,6 +551,39 @@ def test_task_git_main_checkout(t):
     check_read_only(t, ".git/hooks/x", ".git/config", ".git/worktrees/x")
 
 
+def test_task_git_replaced_on_host(t):
+    """Git replaces its files instead of writing to them, which takes the mounts over them away."""
+    main = repository(t)
+    t.image(remoteUser="dev")
+    first = t.cli("task up").ok()
+    config = f"{git_folders(main)[0]}/config"
+    replaced = "Git on this computer replaced"
+    for command in [["task up"], ["task exec", "--", "true"]]:
+        assert replaced not in t.cli(*command).ok().err
+    assert replaced not in first.err
+    time.sleep(2.1)
+    t.sh("git", "-C", main, "config", "dcforge-test.x", "1", check=True)
+    for command in [["task up"], ["task exec", "--", "true"]]:
+        err = t.cli(*command).ok().err
+        assert replaced in err and config in err and "task pause" in err, err
+    t.cli("task pause").ok()
+    assert replaced not in t.cli("task resume").ok().err
+    check_read_only(t, config)
+    assert task_exec(t, t.ws, f"{TASK_GIT} config dcforge-test.x") == "1"
+
+
+def test_task_git_prune_in_container(t):
+    main = repository(t)
+    t.image(remoteUser="dev")
+    t.cli("task up").ok()
+    _, own = git_folders(main)
+    before = sorted(os.listdir(own))
+    assert "prunable" not in task_exec(t, t.ws, f"{TASK_GIT} worktree list --porcelain")
+    t.cli("task exec", "--", "sh", "-c", f"{TASK_GIT} worktree prune --expire now")
+    assert sorted(os.listdir(own)) == before
+    assert "side" in task_exec(t, t.ws, f"{TASK_GIT} status")
+
+
 def test_task_git_submodule_protected(t):
     main = repository(t)
     source = os.path.join(t.folder, "source")
@@ -598,8 +631,16 @@ def own_docker(t):
     """Options for commands that would also find the tasks of others. Containers need the label of `case`."""
     path = os.path.join(t.folder, "own-docker")
     docker = shlex.quote(shutil.which(t.options.docker_path))
+    own = shlex.quote(os.path.realpath(t.folder) + "/")
     t.write({path: f"""#!/bin/sh
 [ "$1" = ps ] && exec {docker} "$@" --filter "label=dcforge.case={t.name}"
+case "$1 $2" in "volume ls" | "network ls")
+  # Those of the case's folders.
+  for name in $({docker} "$@"); do
+    case "$({docker} "$1" inspect "$name" --format '{{{{index .Labels "{TASK}.workspace"}}}}')" in {own}*) echo "$name";; esac
+  done
+  exit;;
+esac
 exec {docker} "$@"
 """})
     os.chmod(path, 0o755)
@@ -730,6 +771,24 @@ def test_task_gc_missing_worktree(t):
     result = t.cli("task gc", "--stopped-days", "0", *own, ws=False).ok().json
     assert [(r["taskId"], r["reason"]) for r in result["removed"]] == [(kept, "stopped")], result
     assert resources(t, kept) == set()
+
+
+def test_task_without_containers(t):
+    """What a failed `task up` left, or `docker rm`, is still known."""
+    image_case(t, mounts=["source=cache,target=/cache,type=volume"], runArgs=["--network", "dcforge-x-none"])
+    own = own_docker(t)
+    assert t.cli("task up").code == 1
+    listed = t.cli("task list", "--json", *own, ws=False).ok().json["tasks"]
+    assert [(task["status"], task["workspaceFolder"]) for task in listed] == [("incomplete", os.path.realpath(t.ws))], listed
+    task = listed[0]["taskId"]
+    assert listed[0]["created"].startswith("20") and volumes(t, f"label={TASK}={task}") == {f"dcforge-{task}-cache"}
+    assert "incomplete" in t.cli("task list", *own, ws=False).ok().out
+    # A folder that exists could still need it.
+    assert t.cli("task gc", "--stopped-days", "0", *own, ws=False).ok().json["removed"] == []
+    shutil.rmtree(t.ws)
+    removed = t.cli("task gc", *own, ws=False).ok().json["removed"]
+    assert [(r["taskId"], r["reason"]) for r in removed] == [(task, "worktree-gone")], removed
+    assert resources(t, task) == set()
 
 
 def test_task_shared_compose_volume_survives(t):
