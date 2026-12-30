@@ -81,7 +81,7 @@ pub fn hint(e: &Error) -> Option<String> {
     ]) {
         format!("Something else uses this port of the host. Stop it, or change the port in appPort, runArgs or the Compose file. '{name} port-forward' reaches ports without publishing them, and takes another one if necessary.")
     } else if has(&["bind source path does not exist"]) {
-        "Docker can't see this folder. If it runs in a virtual machine, as on macOS, the folder has to be shared with it. Often only your home folder is.".into()
+        "Docker can't see this folder. If it runs in a virtual machine, as on macOS, the folder is not shared with it. By default, colima only shares your home folder; /tmp is /private/tmp.".into()
     } else if e.message == "Dev container not found." {
         format!("Create it with '{name} up', with the same --workspace-folder, --config or --id-label. 'docker ps -a' shows all containers.")
     } else if has(&["no such container"]) || has(&["container"]) && has(&["is not running"]) {
@@ -191,5 +191,16 @@ mod tests {
         assert_eq!(closest("upp"), Some("up"));
         assert_eq!(closest("xx"), None);
         assert_eq!(closest("docker"), None);
+    }
+
+    #[test]
+    fn hint_for_unshared_mount() {
+        let error = Error {
+            output:
+                "invalid mount config for type \"bind\": bind source path does not exist: /tmp/x"
+                    .into(),
+            ..Error::new("Command failed: docker run")
+        };
+        assert!(hint(&error).unwrap().contains("not shared"));
     }
 }

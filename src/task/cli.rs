@@ -12,7 +12,7 @@ use crate::error::{Error, Result};
 use crate::js::Obj;
 use crate::log::{Level, Log};
 use crate::options::Args;
-use crate::{container, exec, lockfile, oci, paths, process, stop, up};
+use crate::{container, exec, host_share, lockfile, oci, paths, process, stop, up};
 use serde_json::{json, Value};
 use std::io::Write;
 use std::process::ExitCode;
@@ -95,6 +95,7 @@ fn docker(args: &Args, task: Option<&Task>) -> Docker {
 
 /// `up` for the task. The caller has its lock.
 fn task_up(task: &Task, args: &Args, docker: &Docker, oci: &oci::Client) -> Result<up::Success> {
+    host_share::check_workspace(&task.workspace, docker)?;
     let mut options = up_options(args, task.location(), Obj::new());
     options.container = container_options(args);
     options.id_labels = Some(task.id_labels());

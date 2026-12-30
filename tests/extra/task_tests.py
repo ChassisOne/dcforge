@@ -9,6 +9,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 
 from run import Skip
@@ -759,3 +760,33 @@ def test_task_rm_anonymous_volumes(t):
     assert mount["Name"] in volumes(t)
     t.cli("task rm").ok()
     assert mount["Name"] not in volumes(t)
+
+
+def test_task_unshared_folder_error(t):
+    if sys.platform != "darwin":
+        raise Skip("only for macOS")
+    folder = tempfile.mkdtemp(prefix=f"dcforge-x-{t.name}-", dir="/tmp")
+    try:
+        probe = t.sh(t.options.docker_path, "run", "--rm", "--label", "dcforge.test=1", "--mount",
+                     f"type=bind,source={os.path.realpath(folder)},target=/x", t.base, "true")
+        if probe.code == 0:
+            raise Skip("/tmp is shared with Docker")
+        t.write({".devcontainer/devcontainer.json": {"image": t.base, "runArgs": ["--label", "dcforge.test=1"]}}, folder)
+        result = t.cli("task up", ws=folder)
+        assert result.code == 1 and "not shared with Docker's virtual machine (" in result.err, result.err
+        assert "docker run" not in result.err, result.err
+        assert t.docker("ps", "-aq", "--filter", f"label=devcontainer.local_folder={os.path.realpath(folder)}") == ""
+        result = t.cli("up", ws=folder)
+        assert result.code == 1 and "Hint: " in result.err and "not shared" in result.err, result.err
+    finally:
+        shutil.rmtree(folder)
+
+
+def test_task_compose_missing(t):
+    t.compose()
+    fake = os.path.join(t.folder, "docker")
+    docker = shlex.quote(shutil.which(t.options.docker_path))
+    t.write({fake: f"#!/bin/sh\n[ \"$1\" = compose ] && exit 1\nexec {docker} \"$@\"\n"})
+    os.chmod(fake, 0o755)
+    result = t.cli("task up", "--docker-path", fake, "--docker-compose-path", "/none/docker-compose")
+    assert result.code == 1 and "Hint: Docker Compose was not found" in result.err, result.err

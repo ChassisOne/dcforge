@@ -21,6 +21,7 @@ mod feature_order;
 mod feature_test;
 mod features;
 mod hint;
+mod host_share;
 mod http;
 mod js;
 mod jsonc;
