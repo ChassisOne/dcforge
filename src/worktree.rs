@@ -1,7 +1,8 @@
 //! Makes Git work in the container when the workspace is a linked worktree, whose `.git` is a file
 //! that refers to the repository. https://github.com/devcontainers/cli/issues/796
 
-use crate::js::{get_str, Obj};
+use crate::error::Result;
+use crate::js::{get_str, to_js_string, Obj};
 use crate::log::{Level, Log};
 use crate::paths;
 use serde_json::Value;
@@ -12,6 +13,7 @@ use std::path::Path;
 pub struct Mount {
     pub source: String,
     pub target: String,
+    pub read_only: bool,
 }
 
 impl Mount {
@@ -22,7 +24,8 @@ impl Mount {
             format!("{quote}{name}={path}{quote}")
         };
         let (source, target) = (field("source", &self.source), field("target", &self.target));
-        format!("type=bind,{source},{target}")
+        let read_only = if self.read_only { ",readonly" } else { "" };
+        format!("type=bind,{source},{target}{read_only}")
     }
 
     fn from_fields(fields: &Obj) -> Option<Self> {
@@ -30,6 +33,7 @@ impl Mount {
         Some(Mount {
             source: paths::resolve("/", get(&["source", "src"])?),
             target: paths::resolve("/", get(&["target", "dst", "destination"])?),
+            read_only: false,
         })
     }
 
@@ -51,6 +55,7 @@ impl Mount {
         Some(Mount {
             source: paths::resolve("/", parts.next()?),
             target: paths::resolve("/", parts.next()?),
+            read_only: false,
         })
     }
 
@@ -157,6 +162,7 @@ impl Worktree {
         let mount = Mount {
             source: common(&Self::host_path(&self.folder, &self.git_dir)),
             target: common(&paths::resolve(&container_folder, &self.git_dir)),
+            read_only: false,
         };
         // The innermost mount decides what is there.
         let inside = |m: &&Mount| strip_folder(&mount.target, &m.target).is_some();
@@ -196,6 +202,245 @@ pub fn common_dir_mount(workspace_root: &str, mounts: &[Mount], log: &Log) -> Op
     Some(mount)
 }
 
+/// The folder with `.git` that the workspace is in, and the folder with the repository's data, which
+/// can be in another place for linked worktrees and submodules.
+pub fn repository(workspace_root: &str) -> Option<(String, String)> {
+    let mut folders = Path::new(workspace_root).ancestors();
+    let folder = folders.find(|f| f.join(".git").exists())?;
+    let folder = folder.to_string_lossy().into_owned();
+    let pointer = format!("{folder}/.git");
+    if Path::new(&pointer).is_dir() {
+        return Some((folder, pointer));
+    }
+    let common = common_dir(&folder).or_else(|| {
+        // A submodule.
+        let text = std::fs::read_to_string(&pointer).ok()?;
+        let git_dir = text.lines().find_map(|l| l.strip_prefix("gitdir:"))?;
+        Some(Worktree::host_path(&folder, git_dir.trim()))
+    })?;
+    Some((folder, common))
+}
+
+/// Mounts over the repository's `.git` so that the container can't plant what Git on the host runs
+/// or follows. Read-only and read-write mounts nest: the whole `worktrees` folder is read-only, this
+/// task's own entry is read-write again, its pointer files read-only again.
+///
+/// `mounts` are those of the container, as for `common_dir_mount`. May create an empty `hooks` or
+/// `worktrees` folder, or an empty `config.worktree` file, on the host so they can be mounted.
+pub fn protected_mounts(workspace_root: &str, mounts: &[Mount]) -> Result<Vec<Mount>> {
+    let Some((folder, common)) = repository(workspace_root) else {
+        return Ok(Vec::new());
+    };
+    let pointer = format!("{folder}/.git");
+    let own = Worktree::find(&folder).map(|w| Worktree::host_path(&w.folder, &w.git_dir));
+    let mut protection = Protection::new(mounts);
+    let has_worktree_config = protection.git_dir(&common)?;
+    if Path::new(&pointer).is_file() {
+        protection.add(&pointer, true);
+    }
+    let worktrees = format!("{common}/worktrees");
+    protection.add_folder(&worktrees)?;
+    if let Some(own) = &own {
+        protection.add(own, false);
+        for name in ["commondir", "gitdir"] {
+            protection.add(&format!("{own}/{name}"), true);
+        }
+        if has_worktree_config {
+            protection.add_file(&format!("{own}/config.worktree"))?;
+        }
+    }
+    protection.modules(&format!("{common}/modules"))?;
+    if let Some(own) = &own {
+        protection.modules(&format!("{own}/modules"))?;
+        // Of the main worktree. Files that do not exist are not necessary for Git.
+        for name in ["HEAD", "index"] {
+            let path = format!("{common}/{name}");
+            if exists(&path) {
+                protection.add(&path, true);
+            }
+        }
+    }
+    Ok(protection.added)
+}
+
+fn exists(path: &str) -> bool {
+    Path::new(path).exists()
+}
+
+/// Collects the mounts over those of the container.
+struct Protection {
+    mounts: Vec<Mount>,
+    added: Vec<Mount>,
+}
+
+impl Protection {
+    fn new(mounts: &[Mount]) -> Self {
+        // The paths of the repository do not have links, those of mounts could.
+        let real = |mount: &Mount| {
+            let source = std::fs::canonicalize(&mount.source);
+            let source = source.map(|s| s.to_string_lossy().into_owned());
+            Mount {
+                source: source.unwrap_or_else(|_| mount.source.clone()),
+                ..mount.clone()
+            }
+        };
+        Protection {
+            mounts: mounts.iter().map(real).collect(),
+            added: Vec::new(),
+        }
+    }
+
+    /// Everywhere where the container has the path.
+    fn targets(&self, path: &str) -> Vec<String> {
+        let real = std::fs::canonicalize(path);
+        let real = real.map_or_else(|_| path.to_owned(), |p| p.to_string_lossy().into_owned());
+        let mut found = Vec::new();
+        for (i, mount) in self.mounts.iter().enumerate() {
+            let Some(target) = mount.map(&real).or_else(|| mount.map(path)) else {
+                continue;
+            };
+            // Another mount can be over it. The last one of the same target counts.
+            let is_hidden = self.mounts.iter().enumerate().any(|(j, other)| {
+                let is_inner = (other.target.len(), j) > (mount.target.len(), i);
+                is_inner && strip_folder(&target, &other.target).is_some()
+            });
+            if !is_hidden && !found.contains(&target) {
+                found.push(target);
+            }
+        }
+        found
+    }
+
+    fn add(&mut self, path: &str, read_only: bool) {
+        for target in self.targets(path) {
+            self.added.push(Mount {
+                source: path.to_owned(),
+                target,
+                read_only,
+            });
+        }
+    }
+
+    /// Read-only. Created if it does not exist, because the container could do that otherwise.
+    fn add_folder(&mut self, path: &str) -> Result<()> {
+        if !self.targets(path).is_empty() {
+            std::fs::create_dir_all(path)?;
+            self.add(path, true);
+        }
+        Ok(())
+    }
+
+    fn add_file(&mut self, path: &str) -> Result<()> {
+        if !self.targets(path).is_empty() {
+            let mut options = std::fs::OpenOptions::new();
+            options.create(true).append(true).open(path)?;
+            self.add(path, true);
+        }
+        Ok(())
+    }
+
+    /// What Git runs and reads in a `.git` folder, or in that of a submodule. Returns whether
+    /// there is a configuration for each worktree.
+    fn git_dir(&mut self, path: &str) -> Result<bool> {
+        self.add_folder(&format!("{path}/hooks"))?;
+        let config = format!("{path}/config");
+        let text = std::fs::read_to_string(&config).unwrap_or_default();
+        if exists(&config) {
+            self.add(&config, true);
+        }
+        let value = config_value(&text, "extensions", "worktreeconfig");
+        let is_on = value.is_some_and(|v| {
+            let v = v.to_lowercase();
+            matches!(v.as_str(), "true" | "yes" | "on") || v.parse::<i64>().is_ok_and(|n| n != 0)
+        });
+        if is_on {
+            self.add_file(&format!("{path}/config.worktree"))?;
+        }
+        Ok(is_on)
+    }
+
+    /// The submodules in a folder, whose names can have slashes, and those of the submodules.
+    fn modules(&mut self, folder: &str) -> Result<()> {
+        let Ok(entries) = std::fs::read_dir(folder) else {
+            return Ok(());
+        };
+        let mut folders: Vec<_> = entries
+            .filter_map(std::result::Result::ok)
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .map(|e| e.path().to_string_lossy().into_owned())
+            .collect();
+        folders.sort();
+        for module in folders {
+            let config = format!("{module}/config");
+            if !exists(&config) && !exists(&format!("{module}/HEAD")) {
+                self.modules(&module)?;
+                continue;
+            }
+            self.git_dir(&module)?;
+            let text = std::fs::read_to_string(&config).unwrap_or_default();
+            if let Some(worktree) = config_value(&text, "core", "worktree") {
+                let pointer = format!("{}/.git", paths::resolve(&module, &worktree));
+                if Path::new(&pointer).is_file() {
+                    self.add(&pointer, true);
+                }
+            }
+            self.modules(&format!("{module}/modules"))?;
+        }
+        Ok(())
+    }
+}
+
+/// The last value in one of Git's configuration files, without those that it includes. The names
+/// are lowercase.
+fn config_value(text: &str, section: &str, name: &str) -> Option<String> {
+    let mut is_section = false;
+    let mut found = None;
+    for line in text.lines() {
+        let mut line = line.trim();
+        if let Some((title, rest)) = line.strip_prefix('[').and_then(|l| l.split_once(']')) {
+            is_section = title.trim().to_lowercase() == section;
+            line = rest.trim();
+        }
+        let (key, value) = line.split_once('=').unwrap_or((line, "true"));
+        if is_section && key.trim().to_lowercase() == name {
+            found = Some(plain_value(value.trim()));
+        }
+    }
+    found
+}
+
+/// Without quotes, escapes and comments.
+fn plain_value(value: &str) -> String {
+    let mut text = String::new();
+    let mut quoted = false;
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => quoted = !quoted,
+            '\\' => text.extend(chars.next()),
+            '#' | ';' if !quoted => break,
+            c => text.push(c),
+        }
+    }
+    text.trim_end().to_owned()
+}
+
+/// `containerEnv` entries that turn off automatic gc and maintenance, which would fail for each
+/// commit where parts of `.git` are read-only. They come after those that `env` already has.
+pub fn git_env(env: &Obj) -> Vec<(String, String)> {
+    const COUNT: &str = "GIT_CONFIG_COUNT";
+    let count = env.get(COUNT).map(to_js_string);
+    let mut count: usize = count.and_then(|c| c.trim().parse().ok()).unwrap_or(0);
+    let mut entries = Vec::new();
+    for (key, value) in [("gc.auto", "0"), ("maintenance.auto", "false")] {
+        entries.push((format!("GIT_CONFIG_KEY_{count}"), key.to_owned()));
+        entries.push((format!("GIT_CONFIG_VALUE_{count}"), value.to_owned()));
+        count += 1;
+    }
+    entries.push((COUNT.to_owned(), count.to_string()));
+    entries
+}
+
 /// All additional mounts of the merged configuration and the command line.
 pub fn configured<'a>(merged: &'a Obj, more: &'a [Value]) -> impl Iterator<Item = &'a Value> {
     let mounts = merged.get("mounts").and_then(Value::as_array);
@@ -212,6 +457,7 @@ mod tests {
         Mount {
             source: source.into(),
             target: target.into(),
+            read_only: false,
         }
     }
 
@@ -303,5 +549,256 @@ mod tests {
             service_mounts(service.as_object().unwrap(), [].iter()),
             [mount("/a", "/b"), mount("/c", "/d")]
         );
+    }
+
+    /// A repository `main` with the worktrees `t` and `u`.
+    struct Repository {
+        root: String,
+        _folder: BuildFolder,
+    }
+
+    impl Repository {
+        fn new() -> Self {
+            let folder = BuildFolder::create().unwrap();
+            let root = std::fs::canonicalize(&folder.0).unwrap();
+            let repository = Repository {
+                root: root.to_string_lossy().into_owned(),
+                _folder: folder,
+            };
+            let root = &repository.root;
+            for name in ["t", "u"] {
+                let git_dir = format!("{root}/main/.git/worktrees/{name}");
+                repository.write(&format!("main/.git/worktrees/{name}/commondir"), "../..\n");
+                let pointer = format!("{root}/{name}/.git\n");
+                repository.write(&format!("main/.git/worktrees/{name}/gitdir"), &pointer);
+                repository.write(&format!("{name}/.git"), &format!("gitdir: {git_dir}\n"));
+            }
+            std::fs::create_dir(format!("{root}/main/.git/hooks")).unwrap();
+            for name in ["config", "HEAD", "index"] {
+                repository.write(&format!("main/.git/{name}"), "");
+            }
+            repository
+        }
+
+        fn path(&self, path: &str) -> String {
+            format!("{}/{path}", self.root)
+        }
+
+        fn write(&self, path: &str, content: &str) {
+            let path = self.path(path);
+            std::fs::create_dir_all(paths::dirname(&path)).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+
+        /// The mounts for `t` as `(path, target, read-only)`, with paths of the repository.
+        fn of_worktree(&self) -> Vec<(String, String, bool)> {
+            let git = self.path("main/.git");
+            let mounts = [mount(&self.path("t"), "/workspaces/t"), mount(&git, &git)];
+            self.protected("t", &mounts)
+        }
+
+        fn protected(&self, folder: &str, mounts: &[Mount]) -> Vec<(String, String, bool)> {
+            let protected = protected_mounts(&self.path(folder), mounts).unwrap();
+            let short = |path: &str| path.replacen(&format!("{}/", self.root), "", 1);
+            let short = |m: Mount| (short(&m.source), short(&m.target), m.read_only);
+            protected.into_iter().map(short).collect()
+        }
+    }
+
+    fn same(path: &str, read_only: bool) -> (String, String, bool) {
+        (path.into(), path.into(), read_only)
+    }
+
+    #[test]
+    fn protects_linked_worktree() {
+        let repository = Repository::new();
+        let expected = [
+            same("main/.git/hooks", true),
+            same("main/.git/config", true),
+            ("t/.git".into(), "/workspaces/t/.git".into(), true),
+            same("main/.git/worktrees", true),
+            same("main/.git/worktrees/t", false),
+            same("main/.git/worktrees/t/commondir", true),
+            same("main/.git/worktrees/t/gitdir", true),
+            same("main/.git/HEAD", true),
+            same("main/.git/index", true),
+        ];
+        assert_eq!(repository.of_worktree(), expected);
+        // Also from a folder in it.
+        std::fs::create_dir(repository.path("t/sub")).unwrap();
+        let git = repository.path("main/.git");
+        let mounts = [mount(&repository.path("t"), "/w"), mount(&git, &git)];
+        assert_eq!(repository.protected("t/sub", &mounts).len(), expected.len());
+        // Where nothing of it is in the container, nothing is mounted.
+        assert!(repository.protected("t", &[mount("/x", "/y")]).is_empty());
+    }
+
+    #[test]
+    fn protects_main_checkout() {
+        let repository = Repository::new();
+        std::fs::remove_dir_all(repository.path("main/.git/worktrees")).unwrap();
+        let mounts = [mount(&repository.path("main"), "/workspaces/main")];
+        let expected = ["hooks", "config", "worktrees"].map(|name| {
+            let target = format!("/workspaces/main/.git/{name}");
+            (format!("main/.git/{name}"), target, true)
+        });
+        assert_eq!(repository.protected("main", &mounts), expected);
+        assert!(Path::new(&repository.path("main/.git/worktrees")).is_dir());
+    }
+
+    #[test]
+    fn protects_every_place() {
+        let repository = Repository::new();
+        // The second one hides a part of the first one.
+        let mounts = [
+            mount(&repository.root, "/all"),
+            mount("/elsewhere", "/all/main/.git/hooks"),
+            mount(&repository.path("main"), "/again"),
+        ];
+        let found = repository.protected("main", &mounts);
+        let targets: Vec<_> = found.iter().map(|(_, target, _)| target.as_str()).collect();
+        assert!(!targets.contains(&"/all/main/.git/hooks"), "{targets:?}");
+        for target in [
+            "/again/.git/hooks",
+            "/again/.git/config",
+            "/all/main/.git/config",
+        ] {
+            assert!(targets.contains(&target), "{targets:?}");
+        }
+    }
+
+    #[test]
+    fn protects_submodules() {
+        let repository = Repository::new();
+        let modules = [
+            "main/.git/modules/a",
+            "main/.git/modules/a/modules/b",
+            "main/.git/modules/libs/d",
+            "main/.git/worktrees/t/modules/s",
+        ];
+        for module in modules {
+            repository.write(&format!("{module}/config"), "");
+            std::fs::create_dir(repository.path(&format!("{module}/hooks"))).unwrap();
+        }
+        repository.write("main/.git/modules/c/config", "");
+        let config = "[core]\n\tbare = false\n\tworktree = ../../../../../../t/s\n";
+        repository.write("main/.git/worktrees/t/modules/s/config", config);
+        repository.write("t/s/.git", "gitdir: x\n");
+        let found = repository.of_worktree();
+        for module in modules.iter().chain(&["main/.git/modules/c"]) {
+            for name in ["hooks", "config"] {
+                let expected = same(&format!("{module}/{name}"), true);
+                assert!(found.contains(&expected), "{expected:?}: {found:?}");
+            }
+        }
+        assert!(Path::new(&repository.path("main/.git/modules/c/hooks")).is_dir());
+        let pointer = ("t/s/.git".into(), "/workspaces/t/s/.git".into(), true);
+        assert!(found.contains(&pointer), "{found:?}");
+    }
+
+    #[test]
+    fn protects_submodule_as_workspace() {
+        let repository = Repository::new();
+        repository.write("main/.git/modules/m/config", "");
+        repository.write("main/m/.git", "gitdir: ../.git/modules/m\n");
+        let mounts = [mount(&repository.path("main"), "/w")];
+        let found = repository.protected("main/m", &mounts);
+        let expected = [
+            "main/.git/modules/m/hooks",
+            "main/.git/modules/m/config",
+            "main/m/.git",
+        ];
+        let paths: Vec<_> = found.iter().map(|(path, _, _)| path.as_str()).collect();
+        assert_eq!(paths[..3], expected);
+    }
+
+    #[test]
+    fn creates_missing_hooks_folder() {
+        let repository = Repository::new();
+        let hooks = repository.path("main/.git/hooks");
+        std::fs::remove_dir(&hooks).unwrap();
+        assert_eq!(repository.of_worktree()[0], same("main/.git/hooks", true));
+        assert!(Path::new(&hooks).is_dir());
+    }
+
+    #[test]
+    fn protects_worktree_config() {
+        let repository = Repository::new();
+        let config = "[extensions]\n\tworktreeConfig = true\n";
+        repository.write("main/.git/config", config);
+        repository.write("main/.git/worktrees/t/config.worktree", "[a]\n");
+        let found = repository.of_worktree();
+        for (path, content) in [
+            ("main/.git/config.worktree", ""),
+            ("main/.git/worktrees/t/config.worktree", "[a]\n"),
+        ] {
+            assert!(found.contains(&same(path, true)), "{found:?}");
+            let text = std::fs::read_to_string(repository.path(path)).unwrap();
+            assert_eq!(text, content);
+        }
+    }
+
+    #[test]
+    fn skips_missing_head_and_index() {
+        let repository = Repository::new();
+        let index = repository.path("main/.git/index");
+        std::fs::remove_file(&index).unwrap();
+        let found = repository.of_worktree();
+        assert!(found.contains(&same("main/.git/HEAD", true)));
+        assert!(!found.iter().any(|(path, _, _)| path == "main/.git/index"));
+        assert!(!Path::new(&index).exists());
+    }
+
+    #[test]
+    fn readonly_args() {
+        let mut mount = mount("/a", "/b");
+        assert_eq!(mount.arg(), "type=bind,source=/a,target=/b");
+        mount.read_only = true;
+        assert_eq!(mount.arg(), "type=bind,source=/a,target=/b,readonly");
+    }
+
+    #[test]
+    fn reads_config() {
+        let text = "[core]\n\tworktree = ../a b # c\n[Extensions \"x\"]\nworktreeConfig = true\n[Extensions]\n  WorktreeConfig\n";
+        assert_eq!(
+            config_value(text, "core", "worktree").as_deref(),
+            Some("../a b")
+        );
+        assert_eq!(
+            config_value(text, "extensions", "worktreeconfig").as_deref(),
+            Some("true")
+        );
+        assert_eq!(
+            config_value("[core]\nworktree = \"/a;b\"", "core", "worktree").as_deref(),
+            Some("/a;b")
+        );
+        assert_eq!(
+            config_value("[core] bare = false", "core", "bare").as_deref(),
+            Some("false")
+        );
+        assert_eq!(config_value("[a]\nworktree = b", "core", "worktree"), None);
+    }
+
+    #[test]
+    fn git_env_disables_auto_gc() {
+        let env = |json: Value| git_env(json.as_object().unwrap());
+        let entries = |entries: &[(&str, &str)]| -> Vec<(String, String)> {
+            let owned = entries.iter().map(|(k, v)| (k.to_string(), v.to_string()));
+            owned.collect()
+        };
+        let expected = entries(&[
+            ("GIT_CONFIG_KEY_0", "gc.auto"),
+            ("GIT_CONFIG_VALUE_0", "0"),
+            ("GIT_CONFIG_KEY_1", "maintenance.auto"),
+            ("GIT_CONFIG_VALUE_1", "false"),
+            ("GIT_CONFIG_COUNT", "2"),
+        ]);
+        assert_eq!(env(json!({})), expected);
+        for count in [json!("1"), json!(1)] {
+            let after = env(json!({"GIT_CONFIG_COUNT": count}));
+            assert_eq!(after[0].0, "GIT_CONFIG_KEY_1");
+            assert_eq!(after[2].0, "GIT_CONFIG_KEY_2");
+            assert_eq!(after[4], ("GIT_CONFIG_COUNT".into(), "3".into()));
+        }
     }
 }

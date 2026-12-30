@@ -359,7 +359,7 @@ impl Up<'_> {
         };
         let builder = Builder::new(&self.options.build, self.docker, self.oci, self.config);
         let built = build.run(builder, &self.options.build, self.docker)?;
-        let merged = metadata::merge(&self.config.config, &built.metadata.config);
+        let mut merged = metadata::merge(&self.config.config, &built.metadata.config);
         let image = match built.image {
             Some(image) => image,
             None => project.image_name(self.docker, name, service)?,
@@ -398,11 +398,20 @@ impl Up<'_> {
         } else {
             compose::PodmanOptions::default()
         };
-        let repository = self.worktree_root().and_then(|root| {
+        let mut protected = Vec::new();
+        let mut repository = None;
+        if let Some(root) = self.worktree_root() {
             let added = worktree::configured(&merged, &self.options.mounts);
-            let mounts = worktree::service_mounts(service, added);
-            worktree::common_dir_mount(root, &mounts, self.log())
-        });
+            let mut mounts = worktree::service_mounts(service, added);
+            repository = worktree::common_dir_mount(root, &mounts, self.log());
+            if self.options.task.is_some() {
+                mounts.extend(repository.clone());
+                protected = worktree::protected_mounts(root, &mounts)?;
+            }
+        }
+        if self.options.task.is_some() {
+            add_git_env(&mut merged, service.get("environment"));
+        }
         let content = compose::ContainerOverride {
             version: &project.version_prefix()?,
             service_name: &project.service_name(),
@@ -412,6 +421,7 @@ impl Up<'_> {
             labels: &labels,
             mounts: &self.options.mounts,
             repository,
+            protected,
             use_gpu,
             podman,
             task_volumes: self.options.task.as_ref().map(|task| compose::TaskVolumes {
@@ -451,6 +461,7 @@ impl Up<'_> {
             get_str(&merged, "remoteUser"),
         )?;
         container.patch_system()?;
+        self.warn_about_root(&container);
         let context = Context {
             container_env: Some(container.env.clone()),
             ..self.config.context.clone()
@@ -474,6 +485,21 @@ impl Up<'_> {
         })
     }
 
+    /// Files that root creates in the repository are a problem where the host does not map them.
+    fn warn_about_root(&self, container: &Container) {
+        // SAFETY: The function has no preconditions and can't fail.
+        let is_host_root = || unsafe { libc::getuid() } == 0;
+        let applies = cfg!(target_os = "linux") && self.options.task.is_some() && container.is_root;
+        if !applies || is_host_root() || self.docker.is_rootless_podman() {
+            return;
+        }
+        let root = self.options.location.workspace_root();
+        if let Some((_, folder)) = root.and_then(worktree::repository) {
+            let text = format!("Git in the container runs as root, so it can leave files in {folder} that Git on the host can't change. Set remoteUser to a user that is not root.");
+            self.log().write(&text, Level::Warning);
+        }
+    }
+
     /// Builds the image if necessary and starts a new container.
     fn create(&mut self) -> Result<Metadata> {
         let builder = Builder::new(&self.options.build, self.docker, self.oci, self.config);
@@ -487,7 +513,7 @@ impl Up<'_> {
         } else {
             image.names[0].clone()
         };
-        let args = self.run_args(&merged, &own, &name, &details, image.label.as_deref());
+        let args = self.run_args(&merged, &own, &name, &details, image.label.as_deref())?;
         let result = RunClient::start(self.docker, &args);
         // `docker run` can also fail after creating the container.
         self.container = self.docker.find_container(self.id_labels)?;
@@ -622,6 +648,7 @@ impl Up<'_> {
         if !mounts.is_empty() {
             merged.insert("mounts".into(), mounts.into());
         }
+        add_git_env(merged, None);
         Ok(RunOptions {
             args: args.args,
             mount: mount.into_iter().next(),
@@ -635,7 +662,7 @@ impl Up<'_> {
         image: &str,
         details: &Value,
         metadata: Option<&str>,
-    ) -> Vec<String> {
+    ) -> Result<Vec<String>> {
         let config = &self.config.config;
         let run_args = &own.args;
         let mut args = Vec::new();
@@ -685,8 +712,15 @@ impl Up<'_> {
             let mounts = own.mount.iter().chain(&additional);
             let mounts = mounts.chain(worktree::configured(merged, &self.options.mounts));
             let mounts = worktree::single_mounts(mounts, run_args);
-            if let Some(mount) = worktree::common_dir_mount(root, &mounts, self.log()) {
+            let repository = worktree::common_dir_mount(root, &mounts, self.log());
+            if let Some(mount) = &repository {
                 add(&["--mount", &mount.arg()]);
+            }
+            if self.options.task.is_some() {
+                let mounts: Vec<_> = mounts.into_iter().chain(repository).collect();
+                for mount in worktree::protected_mounts(root, &mounts)? {
+                    add(&["--mount", &mount.arg()]);
+                }
             }
         }
         for label in self.id_labels.iter().chain(&self.task_labels()) {
@@ -758,7 +792,7 @@ impl Up<'_> {
                 }
             }
         }
-        args
+        Ok(args)
     }
 
     /// The labels of a task's containers besides those that identify the dev container.
@@ -794,6 +828,23 @@ impl Up<'_> {
             self.log().write(text, Level::Warning);
         }
         available
+    }
+}
+
+/// Adds settings for Git in a task after those of the configuration, or of the service.
+fn add_git_env(merged: &mut Obj, service_env: Option<&Value>) {
+    let env = merged.entry("containerEnv").or_insert_with(|| json!({}));
+    let Some(env) = env.as_object_mut() else {
+        return;
+    };
+    const COUNT: &str = "GIT_CONFIG_COUNT";
+    let base = match service_env.and_then(|e| e.get(COUNT)) {
+        Some(count) if !env.contains_key(COUNT) => json!({ COUNT: count }),
+        _ => env.clone().into(),
+    };
+    let base = base.as_object().cloned().unwrap_or_default();
+    for (key, value) in worktree::git_env(&base) {
+        env.insert(key, value.into());
     }
 }
 

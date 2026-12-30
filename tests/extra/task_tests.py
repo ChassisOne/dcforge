@@ -12,6 +12,7 @@ import sys
 import time
 
 from run import Skip
+from worktree_tests import repository, state
 
 TASK = "dev.dcforge.task"
 
@@ -481,3 +482,109 @@ def test_task_run_args_name(t):
     assert volume not in volumes(t)
     # Existing volumes stay as they are.
     assert t.cli("task up", ws=folders[0]).ok().json == ups[0].json
+
+
+HOST_GIT = ["-c", "user.name=dcforge-test", "-c", "user.email=test@example.invalid", "-c", "safe.directory=*"]
+# The containers of some tests run as another user than the owner on the host.
+TASK_GIT = "git " + " ".join(f"'{a}'" if "*" in a else a for a in HOST_GIT)
+
+
+def check_read_only(t, *paths):
+    for path in paths:
+        script = f"touch {path}" if path.endswith("/x") else f"echo >> {path}"
+        result = t.cli("task exec", "--", "sh", "-c", script)
+        assert result.code and "Read-only file system" in result.err + result.out, f"{script}: {result.code} {result.err}"
+
+
+def git_folders(main):
+    """The repository's `.git` and the data of the worktree `tree`, which have the same path in the container."""
+    common = os.path.realpath(os.path.join(main, ".git"))
+    return common, f"{common}/worktrees/tree"
+
+
+def check_git_protected(t, configure):
+    main = repository(t)
+    other = os.path.join(t.folder, "other")
+    t.sh("git", "-C", main, "worktree", "add", "-q", "-b", "other", other, check=True)
+    configure()
+    before = state(main)
+    t.cli("task up").ok()
+    common, own = git_folders(main)
+    script = f"{TASK_GIT} status && {TASK_GIT} commit -q --allow-empty -m inside && {TASK_GIT} log -1 && {TASK_GIT} worktree list"
+    out = task_exec(t, t.ws, script)
+    assert "inside" in out and all(f"[{branch}]" in out for branch in ["side", "other"]), out
+    assert "inside" in t.sh("git", *HOST_GIT, "-C", main, "log", "side", "--format=%s", check=True).out
+    check_read_only(t, f"{common}/hooks/x", f"{common}/config", ".git", f"{common}/worktrees/other/x",
+                    f"{common}/HEAD", f"{common}/index")
+    assert task_exec(t, t.ws, "git config gc.auto; git config maintenance.auto") == "0\nfalse"
+    check_read_only(t, f"{own}/commondir", f"{own}/gitdir")
+    task_exec(t, t.ws, f"touch {own}/dcforge-x-probe && rm {own}/dcforge-x-probe")
+    assert state(main) == before
+    return common
+
+
+def test_task_git_protected(t):
+    common = check_git_protected(t, lambda: t.image(remoteUser="dev"))
+    # Also worktrees that did not exist when the container was created.
+    main = os.path.dirname(common)
+    t.sh("git", "-C", main, "worktree", "add", "-q", "-b", "late", os.path.join(t.folder, "late"), check=True)
+    task_exec(t, t.ws, f"ls {common}/worktrees/late/HEAD")
+    check_read_only(t, f"{common}/worktrees/late/x")
+
+
+def test_task_git_protected_compose(t):
+    check_git_protected(t, lambda: t.compose(remoteUser="dev", app={"environment": {
+        "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "a.b", "GIT_CONFIG_VALUE_0": "c"}}))
+    assert task_exec(t, t.ws, "git config a.b") == "c"
+
+
+def test_task_git_main_checkout(t):
+    main = repository(t)
+    t.ws = main
+    t.image(remoteUser="dev")
+    t.cli("task up").ok()
+    task_exec(t, main, f"{TASK_GIT} commit -q --allow-empty -m inside && {TASK_GIT} switch -q -c new")
+    check_read_only(t, ".git/hooks/x", ".git/config", ".git/worktrees/x")
+
+
+def test_task_git_submodule_protected(t):
+    main = repository(t)
+    source = os.path.join(t.folder, "source")
+    t.sh("git", "init", "-q", source, check=True)
+    t.sh("git", *HOST_GIT, "-C", source, "commit", "-q", "--allow-empty", "-m", "s", check=True)
+    t.sh("git", *HOST_GIT, "-c", "protocol.file.allow=always", "-C", t.ws, "submodule", "--quiet", "add", source, "sm", check=True)
+    t.sh("git", *HOST_GIT, "-C", t.ws, "commit", "-qm", "submodule", check=True)
+    # The files `.git` of submodules have relative paths, which are only valid at the same place.
+    real = os.path.realpath(t.ws)
+    t.image(remoteUser="dev", workspaceMount=f"source={real},target={real},type=bind", workspaceFolder=real)
+    t.cli("task up").ok()
+    _, own = git_folders(main)
+    task_exec(t, t.ws, f"{TASK_GIT} submodule status && {TASK_GIT} -C sm commit -q --allow-empty -m y")
+    check_read_only(t, f"{own}/modules/sm/hooks/x", f"{own}/modules/sm/config", "sm/.git")
+
+
+def test_task_git_host_commit_after_container_commit(t):
+    linux_docker(t)
+    main = repository(t)
+    t.image(remoteUser="dev")
+    result = t.cli("task up").ok()
+    assert "runs as root" not in result.err, result.err
+    task_exec(t, t.ws, f"{TASK_GIT} commit -q --allow-empty -m inside")
+    t.sh("git", *HOST_GIT, "-C", t.ws, "commit", "-q", "--allow-empty", "-m", "outside", check=True)
+    assert t.sh("find", os.path.join(main, ".git"), "!", "-user", str(os.getuid()), check=True).out == ""
+
+
+def test_task_git_root_warning(t):
+    linux_docker(t)
+    repository(t)
+    t.image(remoteUser="root")
+    assert "Git in the container runs as root" in t.cli("task up").ok().err
+
+
+def test_worktree_old_up_not_protected(t):
+    main = repository(t)
+    t.image()
+    details = t.inspect(t.cli("up").ok().json["containerId"])
+    git = [m for m in details["Mounts"] if ".git" in m["Destination"]]
+    assert [m["Source"].endswith(os.path.join(main, ".git")) and m["RW"] for m in git] == [True], git
+    assert not [e for e in details["Config"]["Env"] if e.startswith("GIT_CONFIG")]

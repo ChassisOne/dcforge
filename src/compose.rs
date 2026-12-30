@@ -829,6 +829,8 @@ pub struct ContainerOverride<'a> {
     pub mounts: &'a [Value],
     /// The repository of the Git worktree.
     pub repository: Option<worktree::Mount>,
+    /// Mounts over parts of the repository, for a task.
+    pub protected: Vec<worktree::Mount>,
     pub use_gpu: bool,
     pub podman: PodmanOptions,
     pub task_volumes: Option<TaskVolumes<'a>>,
@@ -1023,8 +1025,10 @@ while sleep 1 & wait $$!; do :; done", "-"{arguments}]"#
             let target = target.map_or_else(|| "undefined".into(), to_js_string);
             source.map_or(String::new(), |s| format!("{s}:")) + &target
         };
-        let repository = self.repository.iter();
-        let repository = repository.map(|m| quoted(&format!("{}:{}", m.source, m.target)));
+        let repository = self.repository.iter().chain(&self.protected).map(|m| {
+            let read_only = if m.read_only { ":ro" } else { "" };
+            quoted(&format!("{}:{}{read_only}", m.source, m.target))
+        });
         text += &list(
             "volumes",
             mounts.iter().map(volume).chain(repository).collect(),
@@ -1190,6 +1194,7 @@ mod tests {
             labels: &["a=it's $1".to_owned()],
             mounts: &mounts,
             repository: None,
+            protected: Vec::new(),
             use_gpu: true,
             podman: PodmanOptions::default(),
             task_volumes: None,
@@ -1249,6 +1254,7 @@ volumes:
                 labels: &[],
                 mounts: &[],
                 repository: None,
+                protected: Vec::new(),
                 use_gpu: false,
                 podman: PodmanOptions::default(),
                 task_volumes: None,

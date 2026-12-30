@@ -41,6 +41,8 @@ pub struct Container<'a> {
     pub env: Obj,
     /// The user's name.
     pub user: String,
+    /// Whether the user has the ID 0, with any name.
+    pub is_root: bool,
     pub login_shell: String,
     pub user_data_folder: String,
     pub workspace_folder: Option<String>,
@@ -246,6 +248,7 @@ impl<'a> Container<'a> {
                 .filter(|s| !s.is_empty()))
             .unwrap_or("/bin/sh")
             .to_owned();
+        let is_root = user == "root" || passwd.as_ref().is_some_and(|p| p.uid == "0");
         let home = find_home(&mut shell, &env, passwd.as_ref());
         let data_folder = options
             .container_data_folder
@@ -259,6 +262,7 @@ impl<'a> Container<'a> {
             started_at: time(&details["State"]["StartedAt"]),
             env,
             user,
+            is_root,
             login_shell,
             user_data_folder: paths::resolve(&home, data_folder),
             target: Target {
