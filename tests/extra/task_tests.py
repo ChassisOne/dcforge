@@ -377,6 +377,11 @@ def needs_compose_build(t):
         raise Skip("needs Docker's buildx plugin")
 
 
+def short_image(name):
+    """Podman adds the registry to names of local images."""
+    return name.removeprefix("localhost/").removeprefix("docker.io/library/")
+
+
 def test_task_volumes_isolated(t):
     shared = f"dcforge-x-{t.name}-shared"
     (first, second), ups = up_both(t, lambda: t.image(
@@ -395,7 +400,9 @@ def test_task_volumes_isolated(t):
 def test_task_compose_resources_labelled(t):
     needs_compose_build(t)
     shared, plain = f"dcforge-x-{t.name}-shared", f"dcforge-x-{t.name}-plain"
-    db = sleeper(t, build={"dockerfile_inline": f"FROM {t.base}"}, volumes=["pgdata:/data", "npm:/npm"])
+    # Not `dockerfile_inline`: that needs BuildKit, which `podman compose` turns off.
+    t.write({".devcontainer/db.Dockerfile": f"FROM {t.base}\n"})
+    db = sleeper(t, build={"context": ".", "dockerfile": "db.Dockerfile"}, volumes=["pgdata:/data", "npm:/npm"])
     db.pop("image")
     t.compose(services={"db": db}, top={"volumes": {"pgdata": None, "npm": {"name": shared, "labels": {"a": "b"}}}},
               mounts=["source=extra,target=/extra,type=volume", f"source={plain},target=/plain,type=volume"],
@@ -411,7 +418,7 @@ def test_task_compose_resources_labelled(t):
         details = json.loads(t.docker("volume", "inspect", name))[0]
         assert not details["Labels"], details
     images = t.docker("images", "--format", "{{.Repository}}", "--filter", f"label={TASK}={task}").split()
-    assert f"{project}-db" in images, images
+    assert f"{project}-db" in map(short_image, images), images
 
 
 def address(t, up, service):
@@ -466,7 +473,8 @@ def test_task_fixed_image_name(t):
     for ws, up, content in zip(folders, ups, ["first", "second"]):
         assert task_exec(t, ws, "cat /content") == content
         worker = service_container(t, up, "worker")
-        assert worker["Config"]["Image"] == f"{old}-{up.json['taskId'][:8]}:dev", worker["Config"]["Image"]
+        image = worker["Config"]["Image"]
+        assert short_image(image) == f"{old}-{up.json['taskId'][:8]}:dev", image
         assert t.docker("exec", worker["Id"], "cat", "/content") == content
         # Also with the file that was generated for it.
         t.cli("task pause", ws=ws).ok()
@@ -477,8 +485,8 @@ def test_task_fixed_image_name(t):
 def test_task_run_args_name(t):
     name, volume = f"dcforge-x-{t.name}-c", f"dcforge-x-{t.name}-vol"
     folders, ups = up_both(t, lambda: t.image(runArgs=["--name", name, "-v", f"{volume}:/v"]))
-    names = [t.inspect(up.json["containerId"])["Name"] for up in ups]
-    assert names[0] != names[1] and all(n.startswith(f"/{name}-") for n in names), names
+    names = [t.inspect(up.json["containerId"])["Name"].removeprefix("/") for up in ups]
+    assert names[0] != names[1] and all(n.startswith(f"{name}-") for n in names), names
     for up in ups:
         task = up.json["taskId"]
         assert "instead of" in up.err, up.err
@@ -683,7 +691,7 @@ def test_task_rm_only_own(t):
         removed = result.json["removed"]
         assert len(removed["containers"]) == 2 and len(removed["networks"]) == 1, removed
         assert removed["volumes"] == [f"{ups[0].json['composeProjectName']}_cache"], removed
-        assert f"vsc-x-{task}:latest" in removed["images"], removed
+        assert f"vsc-x-{task}:latest" in map(short_image, removed["images"]), removed
         assert resources(t, task) == {("container", t.docker("ps", "-aq", "--filter", f"name={foreign}")),
                                       ("image", t.docker("images", "-q", image))}
         assert status(t, foreign) == "running" and decoy in volumes(t)
