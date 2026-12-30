@@ -12,7 +12,7 @@ use crate::log::{Level, Log};
 use crate::metadata::{self, Metadata};
 use crate::process::read_chunks;
 use crate::subst::Context;
-use crate::{compose, lifecycle, oci, paths, worktree};
+use crate::{compose, lifecycle, oci, paths, stop, worktree};
 use serde_json::{json, Value};
 use std::cell::OnceCell;
 use std::process::{Child, Stdio};
@@ -194,6 +194,8 @@ impl Up<'_> {
                 }
             }
         }
+        let of_project = [format!("{}={name}", compose::PROJECT_LABEL)];
+        let is_new = self.container.is_none() && self.docker.containers(&of_project)?.is_empty();
         // Other folders can have the same project name.
         let id_labels = self.options.id_labels.as_deref();
         let container = self.container.as_ref();
@@ -216,7 +218,7 @@ impl Up<'_> {
         }
         let is_running = |c: &Value| c["State"]["Status"] == "running";
         if !self.container.as_ref().is_some_and(is_running) {
-            self.start_service(&project, &name)?;
+            self.start_service(&project, &name, is_new)?;
             self.container = self.docker.find_container(&labels)?;
         }
         let container = self.container.as_ref();
@@ -231,7 +233,9 @@ impl Up<'_> {
         })
     }
 
-    fn start_service(&self, project: &compose::Project, name: &str) -> Result<()> {
+    /// Starts the services. If that fails and there was nothing of the project before, nothing is
+    /// left of it but volumes, which can be older.
+    fn start_service(&self, project: &compose::Project, name: &str, is_new: bool) -> Result<()> {
         let service = project.service().map_err(|e| {
             let description = e.message.clone();
             e.describe(description)
@@ -252,6 +256,11 @@ impl Up<'_> {
         }
         args.extend(project.services_to_run());
         self.docker.compose_show(&args).map_err(|e| {
+            if is_new {
+                if let Err(e) = stop::remove_project(name, self.docker) {
+                    self.log().error(&format!("Failed to clean up: {e}"));
+                }
+            }
             const DENIED: &str =
                 "Cannot create container for service app: authorization denied by plugin";
             let description = if e.output.contains(DENIED) {
@@ -401,8 +410,25 @@ impl Up<'_> {
         let result = RunClient::start(self.docker, &args);
         // `docker run` can also fail after creating the container.
         self.container = self.docker.find_container(self.id_labels)?;
+        if result.is_err() {
+            self.remove_if_created();
+        }
         self.run_client = Some(result?);
         Ok(image.metadata)
+    }
+
+    /// Removes the container if it never started, for example because a port is in use. One that
+    /// ended is left for its log.
+    fn remove_if_created(&mut self) {
+        let is_created = |c: &&Value| c["State"]["Status"] == "created";
+        let Some(container) = self.container.as_ref().filter(is_created) else {
+            return;
+        };
+        // Not `-f`, it could have been started in the meantime.
+        match self.docker.capture(&["rm", "-v", docker::id(container)]) {
+            Ok(_) => self.container = None,
+            Err(e) => self.log().error(&format!("Failed to clean up: {e}")),
+        }
     }
 
     /// Whether the remote user should have our UID and GID, so it can write to bind mounts. Only

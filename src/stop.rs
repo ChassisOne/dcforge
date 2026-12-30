@@ -107,7 +107,13 @@ pub fn stop(options: &Options, docker: &Docker) -> Result<Stopped> {
             .iter()
             .map(|c| docker::id(c).to_owned())
             .collect();
-        stop_project(project, &ids, options, docker)?;
+        stop_project(
+            project,
+            &ids,
+            options.remove,
+            options.remove_volumes,
+            docker,
+        )?;
         stopped.container_ids.extend(ids);
     }
     if stopped.container_ids.is_empty() {
@@ -137,13 +143,29 @@ fn stop_container(id: &str, options: &Options, docker: &Docker) -> Result<()> {
     Ok(())
 }
 
+/// Removes the containers and networks of a project, and leaves its volumes.
+pub fn remove_project(name: &str, docker: &Docker) -> Result<()> {
+    let containers = docker.containers(&[format!("{}={name}", compose::PROJECT_LABEL)])?;
+    let ids: Vec<_> = containers
+        .iter()
+        .map(|c| docker::id(c).to_owned())
+        .collect();
+    stop_project(name, &ids, true, false, docker)
+}
+
 /// Stops or removes all containers of a project, also with other profiles.
-fn stop_project(name: &str, ids: &[String], options: &Options, docker: &Docker) -> Result<()> {
+fn stop_project(
+    name: &str,
+    ids: &[String],
+    remove: bool,
+    remove_volumes: bool,
+    docker: &Docker,
+) -> Result<()> {
     if docker.compose_finds_projects()? {
         // Without the files, which could have changed or be gone.
         let mut args = compose::global_args(name, &[]);
-        args.push(if options.remove { "down" } else { "stop" }.into());
-        if options.remove && options.remove_volumes {
+        args.push(if remove { "down" } else { "stop" }.into());
+        if remove && remove_volumes {
             args.push("--volumes".into());
         }
         return docker.compose_show_anywhere(&args);
@@ -157,12 +179,12 @@ fn stop_project(name: &str, ids: &[String], options: &Options, docker: &Docker) 
             docker.capture(&with_ids(&["stop"]))
         })?;
     }
-    if !options.remove {
+    if !remove {
         return Ok(());
     }
     step(&docker.log, "Removing containers and networks", || {
         if !ids.is_empty() {
-            let volumes: &[&str] = if options.remove_volumes { &["-v"] } else { &[] };
+            let volumes: &[&str] = if remove_volumes { &["-v"] } else { &[] };
             docker.capture(&with_ids(&[&["rm", "-f"], volumes].concat()))?;
         }
         if docker.is_podman() {
@@ -170,7 +192,7 @@ fn stop_project(name: &str, ids: &[String], options: &Options, docker: &Docker) 
             let _ = docker.capture(&["pod", "rm", &format!("pod_{name}")]);
         }
         remove_labelled("network", name, docker)?;
-        if options.remove_volumes {
+        if remove_volumes {
             remove_labelled("volume", name, docker)?;
         }
         Ok(())
