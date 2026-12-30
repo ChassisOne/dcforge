@@ -271,6 +271,36 @@ pub fn id(container: &Value) -> &str {
     container["Id"].as_str().unwrap_or("")
 }
 
+/// The folder in the container's labels if the container belongs to another workspace. A container
+/// without the labels belongs to nobody. With `id_labels`, these decide if the container has them.
+pub fn owner_mismatch(
+    container: &Value,
+    workspace_root: &str,
+    id_labels: Option<&[String]>,
+) -> Option<String> {
+    let label = |name: &str| container["Config"]["Labels"][name].as_str();
+    let id_labels = id_labels.unwrap_or_default();
+    let id_labels = id_labels.iter().filter_map(|l| l.split_once('='));
+    let known: Vec<_> = id_labels
+        .filter_map(|(name, value)| Some((name, value, label(name)?)))
+        .collect();
+    let folder = label(HOST_FOLDER_LABEL).filter(|f| !f.is_empty());
+    if let Some((name, _, other)) = known.iter().find(|(_, value, other)| value != other) {
+        let label = || format!("{name}={other}");
+        return Some(folder.map_or_else(label, str::to_owned));
+    }
+    let real = |path: &str| std::fs::canonicalize(path).unwrap_or_else(|_| path.into());
+    let is_ours = |folder: &str| folder == workspace_root || real(folder) == real(workspace_root);
+    folder
+        .filter(|f| known.is_empty() && !is_ours(f))
+        .map(str::to_owned)
+}
+
+/// The error for a container of Docker Compose that belongs to another workspace.
+pub fn owner_error(project: &str, other: &str) -> Error {
+    Error::described(format!("The Docker Compose project '{project}' belongs to the dev container of another folder: {other}. dcforge does not use, stop or remove it. Give this folder its own project name, for example with COMPOSE_PROJECT_NAME, or use 'dcforge task up'."))
+}
+
 /// The environment from a `docker inspect` result.
 pub fn env(details: &Value) -> crate::js::Obj {
     let list = details["Config"]["Env"]
@@ -304,11 +334,32 @@ pub fn to_image_name(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn image_names() {
         assert_eq!(to_image_name("vsc-My Proj!-1a"), "vsc-myproj-1a");
         assert_eq!(to_image_name("vsc-.hidden-1"), "vsc-hidden-1");
         assert_eq!(to_image_name("a..b__c___d--e_-f"), "a.b__c__d--e_f");
+    }
+
+    #[test]
+    fn owners() {
+        let container = |labels: Value| json!({"Config": {"Labels": labels}});
+        let mine = container(json!({"devcontainer.local_folder": "/a/one"}));
+        assert_eq!(owner_mismatch(&mine, "/a/one", None), None);
+        assert_eq!(owner_mismatch(&mine, "/a/two", None), Some("/a/one".into()));
+        let unknown = container(json!({}));
+        assert_eq!(owner_mismatch(&unknown, "/a/two", None), None);
+        let ids = ["x.id=1".to_owned()];
+        let with_id = |id: &str| container(json!({ "x.id": id }));
+        assert_eq!(owner_mismatch(&with_id("1"), "/a/two", Some(&ids)), None);
+        assert!(owner_mismatch(&with_id("2"), "/a/two", Some(&ids)).is_some());
+        // The labels decide if they are there, else the folder.
+        let both = container(json!({"x.id": "1", "devcontainer.local_folder": "/a/one"}));
+        assert_eq!(owner_mismatch(&both, "/a/two", Some(&ids)), None);
+        assert_eq!(owner_mismatch(&mine, "/a/one", Some(&ids)), None);
+        assert!(owner_mismatch(&mine, "/a/two", Some(&ids)).is_some());
+        assert_eq!(owner_mismatch(&unknown, "/a/two", Some(&ids)), None);
     }
 }

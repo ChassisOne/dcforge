@@ -70,7 +70,13 @@ fn find_project(options: &Options, docker: &Docker) -> Result<Option<String>> {
         let files = label(c, compose::FILES_LABEL).unwrap_or("");
         files.contains(compose::START_FILE)
     };
-    Ok(containers.iter().any(is_ours).then_some(name))
+    let dev = containers.iter().filter(|c| is_ours(c));
+    let others: Vec<_> = dev.map(|c| docker::owner_mismatch(c, root, None)).collect();
+    // Nothing would look like there is no such project.
+    if let (Some(Some(other)), true) = (others.first(), others.iter().all(Option::is_some)) {
+        return Err(docker::owner_error(&name, other));
+    }
+    Ok((!others.is_empty()).then_some(name))
 }
 
 pub fn stop(options: &Options, docker: &Docker) -> Result<Stopped> {

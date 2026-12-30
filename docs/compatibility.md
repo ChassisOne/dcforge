@@ -113,6 +113,7 @@ The numbers are those of [its issues](https://github.com/devcontainers/cli/issue
 - If a registry says another digest than that of the content it sent, the download fails.
 - Values of `remoteEnv` and secrets are not visible in the list of processes. Exceptions are variables that would change the `docker` program itself, such as `PATH`, `HOME` and those starting with `DOCKER_`.
 - Generated files are in a folder that only you can read.
+- `up` does not use a Compose container that was created for another workspace folder, and neither do `stop` and `down`. Folders can have the same Compose project name, for example if they have the same name. The official CLI then uses the container of the other folder. dcforge fails with a message and leaves it alone.
 
 ### Others
 

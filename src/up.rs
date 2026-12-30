@@ -194,6 +194,14 @@ impl Up<'_> {
                 }
             }
         }
+        // Other folders can have the same project name.
+        let id_labels = self.options.id_labels.as_deref();
+        let container = self.container.as_ref();
+        let other = container.and_then(|c| docker::owner_mismatch(c, workspace_root, id_labels));
+        if let Some(other) = other {
+            self.container = None;
+            return Err(docker::owner_error(&name, &other));
+        }
         if self.options.expect_existing && self.container.is_none() {
             return Err(Error::described("The expected container does not exist."));
         }
