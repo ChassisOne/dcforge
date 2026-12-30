@@ -86,9 +86,38 @@ jobs:
       - run: cargo build --release --locked
       - name: Build, start, use and remove a dev container
         run: tests/smoke.sh target/release/dcforge
+      - name: Task environments, and what must not affect other projects
+        run: tests/extra/run.py --ours target/release/dcforge task_ safety_ stop_ worktree_ ports_
       - name: Compare a few cases with the official CLI
         run: |
           npm install --prefix "$RUNNER_TEMP/official" --no-audit --no-fund @devcontainers/cli@0.93.0
           tests/compat/compare.py --upstream "$RUNNER_TEMP/official/node_modules/.bin/devcontainer" \
             --ours target/release/devcontainer \
             read-basic read-compose error-missing up-minimal up-metadata exec-json hooks-forms build-basic features-image compose-image
+
+  # Rootless, with Docker Compose on Podman's socket.
+  podman:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: podman --version || (sudo apt-get update && sudo apt-get install -y podman && podman --version)
+      - name: Let Docker Compose use Podman
+        run: |
+          systemctl --user start podman.socket
+          echo "DOCKER_HOST=unix://$XDG_RUNTIME_DIR/podman/podman.sock" >> "$GITHUB_ENV"
+          compose=/usr/libexec/docker/cli-plugins/docker-compose
+          [ -x "$compose" ] || compose=$(command -v docker-compose)
+          mkdir "$RUNNER_TEMP/compose"
+          ln -s "$compose" "$RUNNER_TEMP/compose/docker-compose"
+          echo "$RUNNER_TEMP/compose" >> "$GITHUB_PATH"
+          version=$("$RUNNER_TEMP/compose/docker-compose" version --short)
+          echo "Docker Compose $version"
+          # Older versions can't replace what other files have.
+          printf '2.24.4\n%s\n' "${version#v}" | sort -CV
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo build --release --locked
+      - run: tests/extra/run.py --ours target/release/dcforge --docker-path podman task_ safety_
