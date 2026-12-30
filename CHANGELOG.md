@@ -4,6 +4,16 @@ All notable changes are listed here. The format is that of [Keep a Changelog](ht
 
 ## [Unreleased]
 
+### Added
+
+- `dcforge task`: a separate environment for each workspace folder, for example for the worktrees of coding agents. It has its own ports, volumes, networks, container names and images. The commands are `task up`, `exec`, `shell`, `pause`, `resume`, `rm`, `list`, `gc` and `ports`. See [Task environments](docs/guide.md#task-environments).
+- A hint for folders that are not shared with Docker's virtual machine on macOS.
+
+### Security
+
+- `up`, `stop` and `down` do not use, stop or remove the containers of a Docker Compose project that belong to another workspace folder. Before, a folder with the same project name could take over or remove them.
+- If `up` fails to start a new container or Compose project, it removes what it created. Before, containers and networks were left behind.
+
 ## [0.1.1] - 2026-12-27
 
 ### Changed

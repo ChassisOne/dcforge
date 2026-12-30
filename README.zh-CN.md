@@ -66,6 +66,30 @@ dcforge down                    # 删除容器，项目文件会保留
 
 这些命令默认使用当前目录，也可以用 `--workspace-folder` 指定。结果以 JSON 输出到 stdout，日志输出到 stderr。[使用指南](docs/guide.md)（英文）介绍了更多内容：配置、Features、Compose、Podman、端口、worktree、密钥和命令补全。
 
+## 给 coding agent 用的任务环境
+
+`dcforge task` 为每个目录（通常是每个任务一个 Git worktree）创建一份独立的环境。多个环境可以同时运行，端口、数据库和容器名互不冲突：
+
+```sh
+cd ../app-fix-login             # 仓库的一个 worktree
+dcforge task up                 # 创建或启动这个目录的环境
+dcforge task exec -- npm test   # 在环境里运行命令，已暂停时会自动恢复
+dcforge task ports              # 查看端口在本机的位置
+dcforge task pause              # 停止容器
+dcforge task rm                 # 删除容器、卷、网络和镜像，不删目录
+dcforge task list               # 列出所有目录的环境
+dcforge task gc                 # 清理目录已删除的环境，以及停了一周的环境
+```
+
+- **端口**：配置里的端口会发布到 `127.0.0.1` 的随机端口，用 `task ports` 查看。
+- **卷**：每个任务有自己的卷。想让所有任务共享的缓存，写进 `customizations.dcforge.sharedVolumes`。
+- **写死的名字**：`container_name`、卷和网络的 `name:`、`runArgs` 里的 `--name` 会换成每个任务自己的名字。服务之间仍然可以用原来的 `container_name` 互相访问。
+- 仓库 `.git` 里的 hooks、配置和指针文件在容器里是只读的。`git submodule init`、`update`、`sync`，`git gc`，以及 `git worktree add`、`prune`、`move` 请在主机上运行。
+
+它隔离的是端口、数据库、服务和工具链，**不是安全边界**，挡不住恶意的 agent：在主机上运行 agent 改过的内容之前，请先审查。
+
+Docker Compose 配置需要 Docker Compose 2.24.4 或更高版本，也可以接 Podman 的 socket；不支持 podman-compose。其他命令没有这个要求。详细说明见[使用指南](docs/guide.md#task-environments)（英文）。
+
 ## 兼容性
 
 参照的是官方 CLI 0.93.0。

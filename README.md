@@ -66,6 +66,30 @@ dcforge down                    # Removes it. The files of the project stay
 
 All of them use the current folder, or the one given with `--workspace-folder`. The result is JSON on stdout, and the log is on stderr. The [guide](docs/guide.md) has more: configurations, Features, Compose, Podman, ports, worktrees, secrets and shell completions.
 
+## Task environments for coding agents
+
+`dcforge task` gives every folder its own environment, usually a Git worktree for each task of a coding agent. Several of them run at the same time without sharing ports, databases or container names:
+
+```sh
+cd ../app-fix-login             # A worktree of the repository
+dcforge task up                 # Creates or starts the environment of this folder
+dcforge task exec -- npm test   # Runs a command in it. Resumes it if it is paused
+dcforge task ports              # Where its ports are on this computer
+dcforge task pause              # Stops its containers
+dcforge task rm                 # Removes its containers, volumes, networks and images, not the folder
+dcforge task list               # The environments of all folders
+dcforge task gc                 # Removes those of deleted folders, and those stopped for a week
+```
+
+- **Ports** of the configuration are published on random ports of `127.0.0.1`. `task ports` shows them.
+- **Volumes** belong to one task. Caches that all tasks should share are listed in `customizations.dcforge.sharedVolumes`.
+- **Fixed names** (`container_name`, `name:` of volumes and networks, `--name` in `runArgs`) are replaced by one for each task. Services still find each other by the old `container_name`.
+- Hooks, the configuration and the pointer files in the repository's `.git` are read-only in the container. Run `git submodule init`, `update` and `sync`, `git gc`, and `git worktree add`, `prune` and `move` on the host.
+
+This separates ports, databases, services and tools. **It is not a security boundary** against a malicious agent: review what it changed before you run it on the host.
+
+Docker Compose configurations need Docker Compose 2.24.4 or later, which can also use Podman's socket. podman-compose is not supported. The other commands work with older versions as before. The [guide](docs/guide.md#task-environments) has all details.
+
 ## Compatibility
 
 The reference is version 0.93.0 of the official CLI.

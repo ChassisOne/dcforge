@@ -18,7 +18,7 @@ The most important rule: **what users can observe is the same as with the offici
 
 | | |
 |---|---|
-| Commands | `up.rs`, `build.rs`, `compose.rs`, `exec.rs`, `user_commands.rs`, `read_configuration.rs`, `stop.rs`, `port_forward.rs`, `templates.rs`, `feature_commands.rs`, `feature_test.rs`, `collection.rs` (package, publish, generate-docs), `completion.rs` |
+| Commands | `up.rs`, `build.rs`, `compose.rs`, `exec.rs`, `user_commands.rs`, `read_configuration.rs`, `stop.rs`, `port_forward.rs`, `templates.rs`, `feature_commands.rs`, `feature_test.rs`, `collection.rs` (package, publish, generate-docs), `completion.rs`, and those of `task` in `task/` |
 | Configuration | `config.rs`, `subst.rs`, `metadata.rs`, `worktree.rs` |
 | Features | `features.rs`, `feature_order.rs`, `feature_layers.rs`, `lockfile.rs`, `control_manifest.rs` |
 | Registries | `oci.rs`, `oci_auth.rs` (credentials and tokens), `http.rs` (redirects, proxies, certificates), `archive.rs` |

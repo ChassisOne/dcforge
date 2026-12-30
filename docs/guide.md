@@ -6,6 +6,7 @@
 - [Lifecycle commands](#lifecycle-commands)
 - [Ports](#ports)
 - [Git worktrees](#git-worktrees)
+- [Task environments](#task-environments)
 - [Podman](#podman)
 - [macOS](#macos)
 - [Secrets](#secrets)
@@ -55,6 +56,7 @@ The exit code is 0 if a command worked. That of `exec` and `shell` is the one of
 | `run-user-commands` | Runs the lifecycle commands again in an existing container |
 | `set-up` | Runs a configuration's lifecycle commands in a container that was not created from it |
 | `outdated`, `upgrade` | Show newer versions of the Features, and update the lockfile |
+| `task ..` | A separate environment for each workspace folder, see [Task environments](#task-environments) |
 | `features ..`, `templates ..` | See [Writing Features and Templates](#writing-features-and-templates) |
 
 Options must come before the command to run: in `dcforge exec --workspace-folder app ls -l`, the option `-l` belongs to `ls`.
@@ -156,6 +158,110 @@ dcforge exec git status
 
 The repository is not changed. `--mount-git-worktree-common-dir=false` turns this off. Existing containers have to be created again to get the mount. In the container, don't run `git worktree prune`: other worktrees are not mounted there and look deleted.
 
+## Task environments
+
+A task is a workspace folder, usually a Git worktree, with one configuration. `dcforge task` gives each task its own containers, ports, volumes and networks, so several coding agents can work on a repository at the same time. The other commands behave as before, and do not use these environments.
+
+| Command | |
+|---|---|
+| `task up` | Creates the environment, or starts it again. Two at the same time create only one |
+| `task exec -- <cmd> [args..]` | Runs a command in the dev container and returns its exit code. Resumes the environment if it is paused |
+| `task shell [-- cmd [args..]]` | The same, with the user's shell if there is no command |
+| `task pause`, `task resume` | Stops all containers of the task, and starts them again |
+| `task ports` | Shows where the ports are on this computer |
+| `task list [--json]` | Lists the environments of all tasks |
+| `task rm` | Removes the environment, but not the folder |
+| `task gc [--dry-run] [--stopped-days <n>]` | Removes environments that are not needed anymore |
+
+They use the current folder, or `--workspace-folder` and `--config`. `--task <id>` selects a task by its ID from `task list`, also if its folder is gone. `task up` does not have all options of `up`. To build an environment anew, use `task rm` and then `task up`. It reads `devcontainer-lock.json`, but does not write it.
+
+### Output
+
+`task up` and `task resume` print one line of JSON:
+
+```json
+{"outcome":"success","taskId":"3f9c0a1b2c3d","name":"app/app-fix-login","containerId":"...","composeProjectName":"app-app-fix-login-3f9c0a1b","workspaceFolder":"/src/app-fix-login","remoteWorkspaceFolder":"/workspaces/app-fix-login","ports":[{"service":"db","containerPort":5432,"protocol":"tcp","hostIp":"127.0.0.1","hostPort":49153}]}
+```
+
+- `name` is the name of the repository and that of the folder. `composeProjectName` and `service` only exist with Docker Compose.
+- `task ports` has `outcome`, `taskId` and `ports`. `task pause` has `outcome`, `taskId`, `containerIds` and `composeProjectName`.
+- `task rm` has `outcome`, `taskId` and `removed` with lists of `containers`, `volumes`, `networks` and `images`.
+- `task gc` has `outcome`, `dryRun` and `removed`, a list with `taskId`, `name` and `reason`, which is `worktree-gone` or `stopped`.
+- `task list --json` has `tasks`, a list with `taskId`, `name`, `status` (`running`, `paused`, `partial` or `created`), `workspaceFolder`, `configFile`, `workspaceExists`, `composeProjectName`, `ports` and `created`.
+- After an error, `outcome` is `error`, with `message` and `description`, and the exit code is 1.
+
+### Labels
+
+There is no other state than the labels of containers, volumes, networks and images: `dev.dcforge.task` is the ID, and `dev.dcforge.task.repo`, `.workspace`, `.config` and `.schema` say what it belongs to. Images only have the ID. Dev containers also have the usual `devcontainer.*` labels.
+
+### Ports and names
+
+Everything that would be the same for each task gets a value of its own:
+
+| Configuration | In a task |
+|---|---|
+| `appPort`, `-p` in `runArgs`, `ports` of Compose services | A random port of `127.0.0.1`. It can be another one after `task resume` |
+| Compose project name, also from `COMPOSE_PROJECT_NAME`, `.env` or `name:` | `<repository>-<folder>-<id>`. A message says which name is not used |
+| `container_name` | Removed. The old name stays as an alias in the networks of the project, and `network_mode`, `pid`, `ipc` and `volumes_from` that refer to it are changed |
+| `name:` of Compose volumes and networks | `dcforge-<id>-<name>` |
+| `image` of a service with `build` | `<image>-<id>`, also for other services that use this image |
+| `--name` in `runArgs` | `<name>-<id>` |
+| Named volumes in `mounts`, `workspaceMount` and `runArgs` | `dcforge-<id>-<name>` |
+
+These are left as they are:
+
+- Volumes and networks with `external: true`, `external_links`, and `--network`, `--volumes-from` and `--link` in `runArgs`: they refer to something outside of the project, which tasks share.
+- `hostname` and `domainname`, which are only valid in the container, and `links`, which go by the names of services.
+- `name:` of `configs` and `secrets`, which only matters for Swarm.
+- `network_mode: host`: its ports can't be changed, so two tasks can conflict. There is a warning.
+- Fixed IP addresses and subnets in `networks`: a second task can't create the same subnet.
+- `-P` in `runArgs`: these ports are random already, but not only on `127.0.0.1`.
+
+### Shared volumes
+
+Volumes for caches can be shared between all tasks:
+
+```jsonc
+{
+  "mounts": ["source=npm-cache,target=/home/node/.npm,type=volume"],
+  "customizations": { "dcforge": { "sharedVolumes": ["npm-cache"] } }
+}
+```
+
+They keep their name, are created if they don't exist, have no label, and are never removed. For volumes in Compose files, list their `name:`. Without a `name:`, Compose names them after the project, so they can't be shared.
+
+### Git
+
+The repository's `.git` folder is mounted as with `up`. So that nothing in the container changes what Git runs on the host, these parts of it are read-only:
+
+- `hooks`, `config` and, with `extensions.worktreeConfig`, `config.worktree`;
+- the file `.git` of the worktree, and `commondir` and `gitdir` in its folder in `.git/worktrees`;
+- all of `.git/worktrees` except for the folder of this worktree, also for worktrees that are added later;
+- `hooks`, `config` and the file `.git` of submodules;
+- `HEAD` and `index` of the main worktree, if the task is in another one.
+
+An empty `hooks`, `worktrees` or `config.worktree` is created in `.git` if it is missing. Commits, branches and other daily work are possible as usual, with these limits:
+
+- `git submodule init`, `update` and `sync` fail in the container, because they write the configuration of submodules. Run them on the host before `task up`.
+- `git gc` and `git worktree add`, `prune` and `move` also fail, because `.git/worktrees` is read-only. Run them on the host. Automatic garbage collection is off in the container, with the `GIT_CONFIG_*` environment variables.
+- Submodules of a linked worktree refer to the repository with relative paths. Git only works in them if the container has the workspace at the same path as the host, with `workspaceMount` and `workspaceFolder`.
+- On Linux, a mounted file stays the same when the host replaces it. After the host changed `config`, or the branch of the main worktree, the container sees that after `task pause` and `task resume`.
+- On Linux, files that root creates in the container belong to root on the host too. Git on the host then can't change them. `task up` warns about that: set `remoteUser` to another user.
+- With Docker Compose, only the dev container has these mounts, not other services that mount the repository.
+- Branches of other tasks, `packed-refs` and objects are shared and writable. The container can also leave files like `config.lock` behind, which Git on the host then complains about.
+
+This protects from mistakes, not from an attack. The container can write new files in `.git`, for example `.git/commondir`, and new repositories in the worktree, and Git on the host reads their configuration, which can name programs to run. The same is true for everything in the worktree that you run on the host, such as package scripts and hooks that are part of the project. Review the work of an agent that you don't trust before you use Git or anything else in its folder.
+
+### What is removed
+
+`task rm` removes the containers with their anonymous volumes, and the volumes, networks and images that have the label of the task. It goes only by this label, not by the configuration. It does not touch the folder, shared and external volumes and networks, and anything that other tasks or other commands created. It fails if a container that is not the task's is in its Compose project.
+
+`task gc` does the same for all tasks whose folder does not exist anymore, even if they are running, and for those whose containers have all been stopped for at least 7 days, or the number of days given with `--stopped-days`. `--dry-run` only shows them. A folder on a drive that is not mounted counts as existing. Tasks without any container are not found: use `task rm`.
+
+### Requirements
+
+Docker Compose configurations need Docker Compose 2.24.4 or later, because only these versions can replace parts of the project's files. It can also use Podman's socket. With older versions and with podman-compose, the commands fail with a message about that before they create anything. Building images with Docker Compose 5 also needs the Buildx plugin.
+
 ## Podman
 
 ```sh
@@ -168,7 +274,7 @@ With rootless Podman, files in the workspace belong to you, inside and outside. 
 
 ## macOS
 
-Docker runs in a virtual machine there, for example of Docker Desktop or colima. Only folders that are shared with it can be mounted, often just your home folder. A project in `/tmp` can fail with "bind source path does not exist".
+Docker runs in a virtual machine there, for example of Docker Desktop or colima. Only folders that are shared with it can be mounted, often just your home folder. A project in `/tmp` can fail with "bind source path does not exist". `task up` checks this first for colima and Docker Desktop, and says which folders are shared.
 
 The `docker` program of some installations has no plugins. Compose configurations need the Compose plugin or `docker-compose`, and `--build-secret`, `--platform` and `--push` need the Buildx plugin.
 

@@ -14,7 +14,7 @@ Both CLIs find and use each other's containers, including those with Features or
 | `outdated`, `upgrade` | supported |
 | `features info`, `resolve-dependencies`, `test`, `package`, `publish`, `generate-docs` | supported |
 | `templates apply`, `metadata`, `publish`, `generate-docs` | supported |
-| `shell`, `stop`, `down`, `port-forward`, `completion` | only in dcforge, see [Additions](#additions) |
+| `shell`, `stop`, `down`, `port-forward`, `completion`, `task` | only in dcforge, see [Additions](#additions) |
 
 ## Options
 
@@ -68,6 +68,7 @@ These are not in the official CLI. The numbers are those of [its issues](https:/
 - **`shell [cmd] [args..]`** ([#943](https://github.com/devcontainers/cli/issues/943)) is `up` followed by `exec`, with the user's shell if there is no command. It accepts the options of `up`.
 - **`stop`** and **`down`** ([#386](https://github.com/devcontainers/cli/issues/386)) stop, or stop and remove, the container of a workspace folder, or all containers of its Docker Compose project.
 - **`port-forward [[local:][host:]port..]`** ([#22](https://github.com/devcontainers/cli/issues/22), [#186](https://github.com/devcontainers/cli/issues/186)) forwards local ports to a running container.
+- **`task`** creates a separate environment for each workspace folder, see [Task environments](guide.md#task-environments). With Docker Compose it needs version 2.24.4 or later, and it does not support podman-compose. The other commands work with older versions as before.
 - **`completion <bash|zsh|fish>`** prints a script for the shell.
 - **Git worktrees** ([#796](https://github.com/devcontainers/cli/issues/796)): `up` also mounts the repository of a linked worktree, so Git works in the container. `--mount-git-worktree-common-dir=false` turns it off, and `--mount-git-worktree-common-dir` does what it does in the official CLI.
 - **`build --platform` and `--push` with Docker Compose** ([#404](https://github.com/devcontainers/cli/issues/404)). `--push` needs `--image-name`, unless the service has both `build` and `image`. The official CLI fails with these options.
@@ -114,6 +115,7 @@ The numbers are those of [its issues](https://github.com/devcontainers/cli/issue
 - Values of `remoteEnv` and secrets are not visible in the list of processes. Exceptions are variables that would change the `docker` program itself, such as `PATH`, `HOME` and those starting with `DOCKER_`.
 - Generated files are in a folder that only you can read.
 - `up` does not use a Compose container that was created for another workspace folder, and neither do `stop` and `down`. Folders can have the same Compose project name, for example if they have the same name. The official CLI then uses the container of the other folder. dcforge fails with a message and leaves it alone.
+- If `up` fails to create a container or a new Compose project, for example because a port is in use, it removes the containers and networks that it created. Volumes stay.
 
 ### Others
 
