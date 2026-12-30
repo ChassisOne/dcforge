@@ -3,7 +3,9 @@
 
 pub mod cli;
 pub mod compose;
+pub mod names;
 pub mod ports;
+pub mod volumes;
 
 use crate::config::Location;
 use crate::docker::{CONFIG_FILE_LABEL, HOST_FOLDER_LABEL};
@@ -164,7 +166,6 @@ impl Task {
         ]
     }
 
-    #[allow(dead_code)] // Used by the next commits.
     pub fn labels(&self) -> Vec<String> {
         [self.id_labels(), self.extra_labels()].concat()
     }
@@ -183,7 +184,6 @@ impl Task {
         })
     }
 
-    #[allow(dead_code)] // Used by the next commits.
     pub fn volume_prefix(&self) -> String {
         format!("dcforge-{}-", self.id)
     }

@@ -339,3 +339,145 @@ exec {shlex.quote(shutil.which(t.options.docker_path))} "$@"
 
     check("2.20.0", "Docker Compose", "Docker Compose 2.24.4 or later", "Found 2.20.0")
     check("1.0.6", "podman-compose", "podman-compose is not supported", "Found podman-compose")
+
+
+def up_both(t, configure):
+    """Two tasks with the same configuration: their folders and results."""
+    folders = both(t, configure)
+    return folders, [t.cli("task up", ws=ws).ok() for ws in folders]
+
+
+def service_container(t, up, service):
+    project = up.json["composeProjectName"]
+    filters = ["--filter", f"label=com.docker.compose.project={project}", "--filter", f"label=com.docker.compose.service={service}"]
+    return t.inspect(t.docker("ps", "-aq", *filters))
+
+
+def volumes(t, *filters):
+    return set(t.docker("volume", "ls", "--format", "{{.Name}}", *[a for f in filters for a in ["--filter", f]]).split())
+
+
+def networks(t, *filters):
+    return set(t.docker("network", "ls", "--format", "{{.Name}}", *[a for f in filters for a in ["--filter", f]]).split())
+
+
+def task_exec(t, ws, script):
+    return t.cli("task exec", "--", "sh", "-c", script, ws=ws).ok().out.strip()
+
+
+def sleeper(t, **config):
+    return {"image": t.base, "command": "sleep 600", "labels": {"dcforge.test": "1"}, **config}
+
+
+def needs_compose_build(t):
+    """Newer versions of Docker Compose only build images with this plugin."""
+    if t.sh(t.options.docker_path, "buildx", "version").code:
+        raise Skip("needs Docker's buildx plugin")
+
+
+def test_task_volumes_isolated(t):
+    shared = f"dcforge-x-{t.name}-shared"
+    (first, second), ups = up_both(t, lambda: t.image(
+        mounts=["source=cache,target=/cache,type=volume", f"source={shared},target=/shared,type=volume"],
+        customizations={"dcforge": {"sharedVolumes": [shared]}}))
+    task_exec(t, first, "echo A > /cache/v; echo A > /shared/v")
+    assert task_exec(t, second, "cat /cache/v 2>/dev/null; cat /shared/v; echo B > /shared/w") == "A"
+    assert task_exec(t, first, "cat /shared/w") == "B"
+    for up in ups:
+        task = up.json["taskId"]
+        assert volumes(t, f"label={TASK}={task}") == {f"dcforge-{task}-cache"}
+    details = json.loads(t.docker("volume", "inspect", shared))[0]
+    assert not details["Labels"], details
+
+
+def test_task_compose_resources_labelled(t):
+    needs_compose_build(t)
+    shared, plain = f"dcforge-x-{t.name}-shared", f"dcforge-x-{t.name}-plain"
+    db = sleeper(t, build={"dockerfile_inline": f"FROM {t.base}"}, volumes=["pgdata:/data", "npm:/npm"])
+    db.pop("image")
+    t.compose(services={"db": db}, top={"volumes": {"pgdata": None, "npm": {"name": shared, "labels": {"a": "b"}}}},
+              mounts=["source=extra,target=/extra,type=volume", f"source={plain},target=/plain,type=volume"],
+              customizations={"dcforge": {"sharedVolumes": [shared, plain]}})
+    up = t.cli("task up").ok()
+    task, project = up.json["taskId"], up.json["composeProjectName"]
+    for service in ["app", "db"]:
+        found = labels(service_container(t, up, service))
+        assert found[TASK] == task and found[f"{TASK}.workspace"] == os.path.realpath(t.ws), found
+    assert volumes(t, f"label={TASK}={task}") == {f"{project}_pgdata", f"{project}_extra"}
+    assert networks(t, f"label={TASK}={task}") == {f"{project}_default"}
+    for name in [shared, plain]:
+        details = json.loads(t.docker("volume", "inspect", name))[0]
+        assert not details["Labels"], details
+    images = t.docker("images", "--format", "{{.Repository}}", "--filter", f"label={TASK}={task}").split()
+    assert f"{project}-db" in images, images
+
+
+def address(t, up, service):
+    """The IP address of a service in the network of the project."""
+    details = service_container(t, up, service)
+    (network,) = details["NetworkSettings"]["Networks"].values()
+    return network["IPAddress"]
+
+
+def test_task_fixed_container_name(t):
+    old = f"dcforge-x-{t.name}-db"
+    folders, ups = up_both(t, lambda: t.compose(services={"db": sleeper(t, container_name=old)}))
+    found = [task_exec(t, ws, f"getent hosts {old}").split()[0] for ws in folders]
+    assert found == [address(t, up, "db") for up in ups] and found[0] != found[1], found
+
+
+def test_task_fixed_volume_name(t):
+    old = f"dcforge-x-{t.name}-data"
+
+    def configure():
+        t.compose(services={"db": sleeper(t, volumes=["data:/data"])}, app={"volumes": ["..:/w", "data:/data"]},
+                  top={"volumes": {"data": {"name": old}}})
+
+    (first, second), ups = up_both(t, configure)
+    task_exec(t, first, "echo A > /data/v")
+    assert task_exec(t, second, "ls /data") == ""
+    assert {v for v in volumes(t) if v.endswith(old)} == {f"dcforge-{up.json['taskId']}-{old}" for up in ups}
+
+
+def test_task_fixed_network_name(t):
+    old = f"dcforge-x-{t.name}-net"
+    folders, ups = up_both(t, lambda: t.compose(services={"db": sleeper(t)}, top={"networks": {"default": {"name": old}}}))
+    for ws, up in zip(folders, ups):
+        assert task_exec(t, ws, "getent hosts db").split()[0] == address(t, up, "db")
+    assert {n for n in networks(t) if n.endswith(old)} == {f"dcforge-{up.json['taskId']}-{old}" for up in ups}
+
+
+def test_task_fixed_image_name(t):
+    needs_compose_build(t)
+    old = f"dcforge-x-{t.name}-image"
+
+    def configure():
+        content = "first" if t.ws.endswith(f"dcforge-x-{t.name}/x-{t.name}") else "second"
+        t.write({".devcontainer/Dockerfile": f"FROM {t.base}\nRUN echo {content} > /content\n"})
+        app = {"build": ".", "image": f"{old}:dev"}
+        t.compose(app=app, services={"worker": sleeper(t, image=f"{old}:dev", pull_policy="never")})
+
+    folders, ups = up_both(t, configure)
+    for ws, up, content in zip(folders, ups, ["first", "second"]):
+        assert task_exec(t, ws, "cat /content") == content
+        worker = service_container(t, up, "worker")
+        assert worker["Config"]["Image"] == f"{old}-{up.json['taskId'][:8]}:dev", worker["Config"]["Image"]
+        assert t.docker("exec", worker["Id"], "cat", "/content") == content
+        # Also with the file that was generated for it.
+        t.cli("task pause", ws=ws).ok()
+        assert t.cli("task resume", ws=ws).ok().json["containerId"] == up.json["containerId"]
+    assert t.docker("images", "-q", f"{old}:dev") == ""
+
+
+def test_task_run_args_name(t):
+    name, volume = f"dcforge-x-{t.name}-c", f"dcforge-x-{t.name}-vol"
+    folders, ups = up_both(t, lambda: t.image(runArgs=["--name", name, "-v", f"{volume}:/v"]))
+    names = [t.inspect(up.json["containerId"])["Name"] for up in ups]
+    assert names[0] != names[1] and all(n.startswith(f"/{name}-") for n in names), names
+    for up in ups:
+        task = up.json["taskId"]
+        assert "instead of" in up.err, up.err
+        assert volumes(t, f"label={TASK}={task}") == {f"dcforge-{task}-{volume}"}
+    assert volume not in volumes(t)
+    # Existing volumes stay as they are.
+    assert t.cli("task up", ws=folders[0]).ok().json == ups[0].json

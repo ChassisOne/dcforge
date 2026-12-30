@@ -129,9 +129,17 @@ class Case:
                 for name in listed.split():
                     self.docker(kind, "rm", name, check=False)
             self.docker("pod", "rm", "-f", f"pod_{project}", check=False)
+        tasks = {(c["Config"]["Labels"] or {}).get("dev.dcforge.task") for c in containers} - {None}
+        for task in tasks:
+            listed = self.docker("volume", "ls", "-q", "--filter", f"label=dev.dcforge.task={task}", check=False)
+            for name in listed.split():
+                self.docker("volume", "rm", name, check=False)
+        for kind in ["network", "volume"]:
+            for name in self.docker(kind, "ls", "--format", "{{.Name}}", check=False).split():
+                if name.startswith(f"dcforge-x-{self.name}-"):
+                    self.docker(kind, "rm", name, check=False)
         names = self.docker("images", "--format", "{{.Repository}}:{{.Tag}}", check=False).split()
         mine = [n for n in names if self.name_in(n)]
-        tasks = {(c["Config"]["Labels"] or {}).get("dev.dcforge.task") for c in containers} - {None}
         for task in tasks:
             mine += self.docker("images", "-q", "--filter", f"label=dev.dcforge.task={task}", check=False).split()
         if mine:

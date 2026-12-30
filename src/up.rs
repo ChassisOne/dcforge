@@ -99,6 +99,10 @@ pub fn up(options: &Options, docker: &Docker, oci: &oci::Client) -> Result<Succe
         config: &config,
         workspace: &loaded.workspace,
         id_labels: &id_labels,
+        shared_volumes: match options.task {
+            Some(_) => task::volumes::shared_volumes(&config.config, &docker.log),
+            None => Vec::new(),
+        },
         container: None,
         run_client: None,
     };
@@ -139,9 +143,17 @@ struct Up<'a> {
     config: &'a Config,
     workspace: &'a WorkspaceConfig,
     id_labels: &'a [String],
+    /// The names of volumes that tasks share.
+    shared_volumes: Vec<String>,
     /// The container once it exists.
     container: Option<Value>,
     run_client: Option<RunClient>,
+}
+
+/// The parts of the configuration that `docker run` gets, which are not in the metadata.
+struct RunOptions {
+    args: Vec<String>,
+    mount: Option<Value>,
 }
 
 impl Up<'_> {
@@ -189,7 +201,8 @@ impl Up<'_> {
             self.docker.check_compose_for_tasks()?;
         }
         let task_project = task.map(Task::compose_project);
-        let project = compose::Project::read_as(self.docker, self.config, task_project.as_deref())?;
+        let mut project =
+            compose::Project::read_as(self.docker, self.config, task_project.as_deref())?;
         let mut name = project.name(workspace_root)?;
         let mut labels = project.labels(&name);
         self.container = self.docker.find_container(&labels)?;
@@ -236,7 +249,7 @@ impl Up<'_> {
         }
         let is_running = |c: &Value| c["State"]["Status"] == "running";
         if !self.container.as_ref().is_some_and(is_running) {
-            self.start_service(&project, &name, is_new)?;
+            self.start_service(&mut project, &name, is_new)?;
             self.container = self.docker.find_container(&labels)?;
         }
         let container = self.container.as_ref();
@@ -253,14 +266,20 @@ impl Up<'_> {
 
     /// Starts the services. If that fails and there was nothing of the project before, nothing is
     /// left of it but volumes, which can be older.
-    fn start_service(&self, project: &compose::Project, name: &str, is_new: bool) -> Result<()> {
+    fn start_service(
+        &self,
+        project: &mut compose::Project,
+        name: &str,
+        is_new: bool,
+    ) -> Result<()> {
+        // Before the generated files, which build and start what this one names.
+        let task_files = self.task_files(project)?;
         let service = project.service().map_err(|e| {
             let description = e.message.clone();
             e.describe(description)
         })?;
         let mut files = project.files();
-        // Before the generated files, which build and start what this one names.
-        files.extend(self.task_files(project)?);
+        files.extend(task_files);
         let restored = self.container.as_ref().and_then(|c| {
             let labels = c["Config"]["Labels"].as_object()?;
             compose::persisted_files(labels, self.log())
@@ -293,17 +312,22 @@ impl Up<'_> {
     }
 
     /// The options for the file with what is different in a task.
-    fn task_files(&self, project: &compose::Project) -> Result<Vec<String>> {
+    fn task_files(&self, project: &mut compose::Project) -> Result<Vec<String>> {
         let Some(task) = &self.options.task else {
             return Ok(Vec::new());
         };
         let version = project.version_prefix()?;
-        let made = task::compose::task_override(project.resolved(), &version, task, true);
+        let options = task::compose::Options {
+            task,
+            dev_service: &project.service_name(),
+            rewrite_ports: true,
+            shared: &self.shared_volumes,
+        };
+        let made = task::compose::task_override(project.resolved(), &version, &options);
+        project.set_images(&made.images);
+        task::volumes::ensure_shared_volumes(self.docker, &made.shared_volumes)?;
         for warning in &made.warnings {
             self.log().write(warning, Level::Warning);
-        }
-        if made.content.is_empty() {
-            return Ok(Vec::new());
         }
         let text = format!(
             "Docker Compose override file for the task:\n{}",
@@ -390,8 +414,19 @@ impl Up<'_> {
             repository,
             use_gpu,
             podman,
+            task_volumes: self.options.task.as_ref().map(|task| compose::TaskVolumes {
+                labels: task.labels(),
+                shared: &self.shared_volumes,
+                resolved: project.resolved(),
+            }),
         }
         .content(|| inspect().cloned())?;
+        if self.options.task.is_some() {
+            let mounts = merged.get("mounts").and_then(Value::as_array);
+            let mut names = task::volumes::volume_names(mounts.map_or(&[], Vec::as_slice));
+            names.retain(|n| self.shared_volumes.contains(n));
+            task::volumes::ensure_shared_volumes(self.docker, &names)?;
+        }
         let text = format!("Docker Compose override file for creating container:\n{content}");
         self.log().debug(&text);
         let folder = self.options.build.persisted_folder()?;
@@ -444,14 +479,15 @@ impl Up<'_> {
         let builder = Builder::new(&self.options.build, self.docker, self.oci, self.config);
         let image = builder.build(&[], true)?;
         let details = image.details(self.docker)?;
-        let merged = metadata::merge(&self.config.config, &image.metadata.config);
+        let mut merged = metadata::merge(&self.config.config, &image.metadata.config);
+        let own = self.own_run_options(&mut merged)?;
         let name = if self.updates_user_id(&merged) {
             let user = self.container_user(&merged);
             self.update_user_id(&merged, &image.names[0], &details, user.as_deref())?
         } else {
             image.names[0].clone()
         };
-        let args = self.run_args(&merged, &name, &details, image.label.as_deref());
+        let args = self.run_args(&merged, &own, &name, &details, image.label.as_deref());
         let result = RunClient::start(self.docker, &args);
         // `docker run` can also fail after creating the container.
         self.container = self.docker.find_container(self.id_labels)?;
@@ -558,18 +594,50 @@ impl Up<'_> {
             .or_else(|| get_str(merged, "containerUser").map(str::to_owned))
     }
 
+    /// The `runArgs` and the workspace mount. For a task, also gives it its own volumes and ports.
+    fn own_run_options(&self, merged: &mut Obj) -> Result<RunOptions> {
+        let args = str_list(self.config.config.get("runArgs"));
+        let mount = self.workspace.mount.clone();
+        let Some(task) = &self.options.task else {
+            return Ok(RunOptions { args, mount });
+        };
+        let (prefix, shared) = (task.volume_prefix(), &self.shared_volumes);
+        let args = task::ports::rewrite_run_args(&args);
+        let args = task::names::rewrite_run_args(&args, task, shared);
+        for warning in &args.warnings {
+            self.log().write(warning, Level::Warning);
+        }
+        let mounts = merged.get("mounts").and_then(Value::as_array);
+        let mut mounts = mounts.cloned().unwrap_or_default();
+        mounts = task::volumes::prefix_mounts(&mounts, &prefix, shared);
+        let mount = task::volumes::prefix_mounts(mount.as_slice(), &prefix, shared);
+        let names = task::volumes::volume_names(&[&*mounts, &*mount].concat());
+        let (shared, own): (Vec<_>, Vec<_>) = names.into_iter().partition(|n| shared.contains(n));
+        let labels = task.labels();
+        task::volumes::ensure_volumes(self.docker, &own, &labels, None)?;
+        let driver = args.driver.as_deref();
+        task::volumes::ensure_volumes(self.docker, &args.volumes, &labels, driver)?;
+        let shared = [shared, args.shared].concat();
+        task::volumes::ensure_shared_volumes(self.docker, &shared)?;
+        if !mounts.is_empty() {
+            merged.insert("mounts".into(), mounts.into());
+        }
+        Ok(RunOptions {
+            args: args.args,
+            mount: mount.into_iter().next(),
+        })
+    }
+
     fn run_args(
         &self,
         merged: &Obj,
+        own: &RunOptions,
         image: &str,
         details: &Value,
         metadata: Option<&str>,
     ) -> Vec<String> {
         let config = &self.config.config;
-        let mut run_args = str_list(config.get("runArgs"));
-        if self.options.task.is_some() {
-            run_args = task::ports::rewrite_run_args(&run_args);
-        }
+        let run_args = &own.args;
         let mut args = Vec::new();
         let mut add = |values: &[&str]| args.extend(values.iter().map(|v| v.to_string()));
         add(&["run", "--sig-proxy=false", "-a", "STDOUT", "-a", "STDERR"]);
@@ -594,7 +662,7 @@ impl Up<'_> {
                 },
             ]);
         }
-        if let Some(mount) = self.workspace.mount.as_ref().filter(|m| truthy(m)) {
+        if let Some(mount) = own.mount.as_ref().filter(|m| truthy(m)) {
             add(&["--mount", &to_js_string(mount)]);
         }
         if let Some(mount) = &self.workspace.additional_mount {
@@ -614,9 +682,9 @@ impl Up<'_> {
         if let Some(root) = self.worktree_root() {
             let workspace = self.workspace;
             let additional = workspace.additional_mount.clone().map(Value::from);
-            let own = workspace.mount.iter().chain(&additional);
-            let mounts = own.chain(worktree::configured(merged, &self.options.mounts));
-            let mounts = worktree::single_mounts(mounts, &run_args);
+            let mounts = own.mount.iter().chain(&additional);
+            let mounts = mounts.chain(worktree::configured(merged, &self.options.mounts));
+            let mounts = worktree::single_mounts(mounts, run_args);
             if let Some(mount) = worktree::common_dir_mount(root, &mounts, self.log()) {
                 add(&["--mount", &mount.arg()]);
             }
@@ -642,7 +710,7 @@ impl Up<'_> {
                     .iter()
                     .any(|f| a == f || a.starts_with(&format!("{f}=")))
             });
-            let run_user = find_user_arg(&run_args);
+            let run_user = find_user_arg(run_args);
             let user = get_str(merged, "remoteUser")
                 .or(run_user.as_deref())
                 .unwrap_or_else(|| docker::user(details));
@@ -651,7 +719,7 @@ impl Up<'_> {
             }
         }
         // `runArgs` can override the options above, and the options below override `runArgs`.
-        for arg in &run_args {
+        for arg in run_args {
             add(&[arg]);
         }
         if self.use_gpu() {

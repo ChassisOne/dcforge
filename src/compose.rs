@@ -351,6 +351,18 @@ impl<'a> Project<'a> {
         &self.resolved
     }
 
+    /// Uses other names for the images of services.
+    pub fn set_images(&mut self, images: &[(String, String)]) {
+        let services = self.resolved.get_mut("services");
+        let mut services = services.and_then(Value::as_object_mut);
+        for (service, image) in images {
+            let service = services.as_mut().and_then(|s| s.get_mut(service));
+            if let Some(service) = service.and_then(Value::as_object_mut) {
+                service.insert("image".into(), image.as_str().into());
+            }
+        }
+    }
+
     /// The options for the files and profiles.
     pub fn files(&self) -> Vec<String> {
         let files = self.files.iter().map(|f| ("-f", f));
@@ -819,6 +831,30 @@ pub struct ContainerOverride<'a> {
     pub repository: Option<worktree::Mount>,
     pub use_gpu: bool,
     pub podman: PodmanOptions,
+    pub task_volumes: Option<TaskVolumes<'a>>,
+}
+
+/// How the volumes of `mounts` are created for a task.
+pub struct TaskVolumes<'a> {
+    pub labels: Vec<String>,
+    /// The names of those that tasks share, which exist already.
+    pub shared: &'a [String],
+    /// The project's files, which can also have the volumes.
+    pub resolved: &'a Obj,
+}
+
+impl TaskVolumes<'_> {
+    fn settings(&self, name: &str) -> String {
+        let configured = self.resolved.get("volumes").and_then(|v| v.get(name));
+        if configured.is_some() {
+            return String::new();
+        }
+        if self.shared.iter().any(|s| s == name) {
+            return format!("\n    name: {}\n    external: true", quoted(name));
+        }
+        let labels: Vec<_> = self.labels.iter().map(|l| quoted(l)).collect();
+        format!("\n    labels:\n      - {}", labels.join("\n      - "))
+    }
 }
 
 /// What a container needs with Podman on Linux, like `docker run` for the other configurations.
@@ -1011,6 +1047,8 @@ while sleep 1 & wait $$!; do :; done", "-"{arguments}]"#
             text += &format!("\n  \n  {}:", to_js_string(&mount["source"]));
             if get_truthy(mount, "external").is_some() {
                 text += "\n    external: true";
+            } else if let Some(volumes) = &self.task_volumes {
+                text += &volumes.settings(&to_js_string(&mount["source"]));
             }
         }
         if self.podman.no_pod {
@@ -1154,6 +1192,7 @@ mod tests {
             repository: None,
             use_gpu: true,
             podman: PodmanOptions::default(),
+            task_volumes: None,
         }
         .content(|| Ok(json!({"Config": {"Entrypoint": ["/e", "$X"], "Cmd": ["c\"d"]}})));
         let expected = r#"version: '3'
@@ -1212,6 +1251,7 @@ volumes:
                 repository: None,
                 use_gpu: false,
                 podman: PodmanOptions::default(),
+                task_volumes: None,
             }
             .content(|| Ok(json!({"Config": {"Entrypoint": null, "Cmd": ["image"]}})));
             let content = content.unwrap();
