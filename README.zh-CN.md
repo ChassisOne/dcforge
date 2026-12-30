@@ -84,7 +84,7 @@ dcforge task gc                 # 清理目录已删除的环境，以及停了�
 - **端口**：配置里的端口会发布到 `127.0.0.1` 的随机端口，用 `task ports` 查看。
 - **卷**：每个任务有自己的卷。想让所有任务共享的缓存，写进 `customizations.dcforge.sharedVolumes`。
 - **写死的名字**：`container_name`、卷和网络的 `name:`、`runArgs` 里的 `--name` 会换成每个任务自己的名字。服务之间仍然可以用原来的 `container_name` 互相访问。
-- 仓库 `.git` 里的 hooks、配置和指针文件在容器里是只读的。`git submodule init`、`update`、`sync`，`git gc`，以及 `git worktree add`、`prune`、`move` 请在主机上运行。
+- 仓库 `.git` 里的 hooks、配置和指针文件在容器里是只读的。主机上的 Git 一旦替换了其中的文件，它就不再只读，直到下次 `task pause` 再 `task resume`；`task exec` 会提醒。`git submodule init`、`update`、`sync`，`git gc`，以及 `git worktree add`、`prune`、`move` 请在主机上运行。
 
 它隔离的是端口、数据库、服务和工具链，**不是安全边界**，挡不住恶意的 agent：在主机上运行 agent 改过的内容之前，请先审查。
 

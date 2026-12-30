@@ -160,7 +160,7 @@ The repository is not changed. `--mount-git-worktree-common-dir=false` turns thi
 
 ## Task environments
 
-A task is a workspace folder, usually a Git worktree, with one configuration. `dcforge task` gives each task its own containers, ports, volumes and networks, so several coding agents can work on a repository at the same time. The other commands behave as before, and do not use these environments.
+A task is a workspace folder, usually a Git worktree, with one configuration. `dcforge task` gives each task its own containers, ports, volumes and networks, so several coding agents can work on a repository at the same time. The other commands behave as before. They find containers by their folder, like the official CLI, so in the folder of a task they also find its dev container: `exec` and `up` use it, `stop` stops it, and `down` removes it. Use only the `task` commands in such a folder.
 
 | Command | |
 |---|---|
@@ -187,7 +187,7 @@ They use the current folder, or `--workspace-folder` and `--config`. `--task <id
 - `task ports` has `outcome`, `taskId` and `ports`. `task pause` has `outcome`, `taskId`, `containerIds` and `composeProjectName`.
 - `task rm` has `outcome`, `taskId` and `removed` with lists of `containers`, `volumes`, `networks` and `images`.
 - `task gc` has `outcome`, `dryRun` and `removed`, a list with `taskId`, `name` and `reason`, which is `worktree-gone` or `stopped`.
-- `task list --json` has `tasks`, a list with `taskId`, `name`, `status` (`running`, `paused`, `partial` or `created`), `workspaceFolder`, `configFile`, `workspaceExists`, `composeProjectName`, `ports` and `created`.
+- `task list --json` has `tasks`, a list with `taskId`, `name`, `status` (`running`, `paused`, `partial`, `created`, or `incomplete` if there are only volumes or networks, for example after a failed `task up`), `workspaceFolder`, `configFile`, `workspaceExists`, `composeProjectName`, `ports` and `created`.
 - After an error, `outcome` is `error`, with `message` and `description`, and the exit code is 1.
 
 ### Labels
@@ -243,9 +243,9 @@ The repository's `.git` folder is mounted as with `up`. So that nothing in the c
 An empty `hooks`, `worktrees` or `config.worktree` is created in `.git` if it is missing. Commits, branches and other daily work are possible as usual, with these limits:
 
 - `git submodule init`, `update` and `sync` fail in the container, because they write the configuration of submodules. Run them on the host before `task up`.
-- `git gc` and `git worktree add`, `prune` and `move` also fail, because `.git/worktrees` is read-only. Run them on the host. Automatic garbage collection is off in the container, with the `GIT_CONFIG_*` environment variables.
+- `git gc` and `git worktree add` and `move` also fail, and `prune` can't remove anything, because `.git/worktrees` is read-only. Run them on the host. Automatic garbage collection is off in the container, with the `GIT_CONFIG_*` environment variables.
 - Submodules of a linked worktree refer to the repository with relative paths. Git only works in them if the container has the workspace at the same path as the host, with `workspaceMount` and `workspaceFolder`.
-- On Linux, a mounted file stays the same when the host replaces it. After the host changed `config`, or the branch of the main worktree, the container sees that after `task pause` and `task resume`.
+- **The protection of a file ends when Git on the host replaces it**, because the mount goes away with the old file. Git does that with `config` for example in `git config`, `git remote` and `git push -u`, and with `HEAD` and `index` of the main worktree all the time. From then on the container can change the file, until the environment starts again. `task up`, `task exec` and `task shell` warn about it, except for `HEAD` and `index`. `task pause` and then `task resume` protect the files again, but end what runs in the containers. The same is true for `.git/worktrees`, which Git removes with the last linked worktree. `hooks` stays protected.
 - On Linux, files that root creates in the container belong to root on the host too. Git on the host then can't change them. `task up` warns about that: set `remoteUser` to another user.
 - With Docker Compose, only the dev container has these mounts, not other services that mount the repository.
 - Branches of other tasks, `packed-refs` and objects are shared and writable. The container can also leave files like `config.lock` behind, which Git on the host then complains about.
@@ -256,7 +256,7 @@ This protects from mistakes, not from an attack. The container can write new fil
 
 `task rm` removes the containers with their anonymous volumes, and the volumes, networks and images that have the label of the task. It goes only by this label, not by the configuration. It does not touch the folder, shared and external volumes and networks, and anything that other tasks or other commands created. It fails if a container that is not the task's is in its Compose project.
 
-`task gc` does the same for all tasks whose folder does not exist anymore, even if they are running, and for those whose containers have all been stopped for at least 7 days, or the number of days given with `--stopped-days`. `--dry-run` only shows them. A folder on a drive that is not mounted counts as existing. Tasks without any container are not found: use `task rm`.
+`task gc` does the same for all tasks whose folder does not exist anymore, even if they are running, and for those whose containers have all been stopped for at least 7 days, or the number of days given with `--stopped-days`. `--dry-run` only shows them. A folder on a drive that is not mounted counts as existing. It also finds what is left of tasks without containers, but only removes that if the folder is gone.
 
 ### Requirements
 
@@ -274,7 +274,7 @@ With rootless Podman, files in the workspace belong to you, inside and outside. 
 
 ## macOS
 
-Docker runs in a virtual machine there, for example of Docker Desktop or colima. Only folders that are shared with it can be mounted, often just your home folder. A project in `/tmp` can fail with "bind source path does not exist". `task up` checks this first for colima and Docker Desktop, and says which folders are shared.
+Docker runs in a virtual machine there, for example of Docker Desktop or colima. Only folders that are shared with it can be mounted, often just your home folder. A project in `/tmp` can fail with "bind source path does not exist". `task up` checks this first for colima, and says which folders are shared.
 
 The `docker` program of some installations has no plugins. Compose configurations need the Compose plugin or `docker-compose`, and `--build-secret`, `--platform` and `--push` need the Buildx plugin.
 

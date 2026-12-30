@@ -84,7 +84,7 @@ dcforge task gc                 # Removes those of deleted folders, and those st
 - **Ports** of the configuration are published on random ports of `127.0.0.1`. `task ports` shows them.
 - **Volumes** belong to one task. Caches that all tasks should share are listed in `customizations.dcforge.sharedVolumes`.
 - **Fixed names** (`container_name`, `name:` of volumes and networks, `--name` in `runArgs`) are replaced by one for each task. Services still find each other by the old `container_name`.
-- Hooks, the configuration and the pointer files in the repository's `.git` are read-only in the container. Run `git submodule init`, `update` and `sync`, `git gc`, and `git worktree add`, `prune` and `move` on the host.
+- Hooks, the configuration and the pointer files in the repository's `.git` are read-only in the container. If Git on the host replaces one of these files, that ends until the next `task pause` and `task resume`, and `task exec` warns about it. Run `git submodule init`, `update` and `sync`, `git gc`, and `git worktree add`, `prune` and `move` on the host.
 
 This separates ports, databases, services and tools. **It is not a security boundary** against a malicious agent: review what it changed before you run it on the host.
 
