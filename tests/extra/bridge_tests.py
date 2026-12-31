@@ -312,7 +312,7 @@ def test_channel_git_identity(t):
     for file, name in [("one", "Some 'O One"), ("two", "Other")]:
         on_host(t.ws, t, "config", "user.name", name)
         on_host(t.ws, t, "config", "user.email", "one@example.invalid")
-        script = f"echo x > {file} && git -c safe.directory='*' add {file} && git -c safe.directory='*' commit -qm {file}"
+        script = f"echo x > {file} && git add {file} && git commit -qm {file}"
         channel(t, script).ok()
         shown = t.sh("git", "-C", t.ws, "log", "-1", "--format=%an <%ae> %s", check=True).out
         assert shown == f"{name} <one@example.invalid> {file}\n", shown
@@ -735,12 +735,12 @@ def test_bridge_task_up_unapproved(t):
     assert "in a terminal" in result.json["systemMessage"] and not os.path.exists(f"{t.ws}/planted")
 
 
-def codex_hook(t, command, cwd=None, event="PreToolUse", program=None, **env):
+def codex_hook(t, command, cwd=None, event="PreToolUse", program=None, workdir=None, **env):
     """Runs the hook for a command of the model. `program` is the dcforge in its script."""
     cwd = cwd or t.ws
     text = script(t, "codex-hook.sh", program or os.path.realpath(t.options.ours))
     data = {"session_id": "c-1", "cwd": cwd, "hook_event_name": event}
-    data.update({"source": "startup"} if event == "SessionStart" else {"tool_name": "Bash", "tool_input": {"command": command}})
+    data.update({"source": "startup"} if event == "SessionStart" else {"tool_name": "Bash", "tool_input": {"command": command, **({"workdir": workdir} if workdir else {})}})
     env = {"CODEX_HOME": f"{t.folder}/codex", "SHELL": "/bin/bash", **env}
     return t.sh("/bin/sh", "-c", text, cwd=cwd, stdin=json.dumps(data), env=env)
 
@@ -774,13 +774,65 @@ def test_codex_hook_round_trip(t):
     # In other repositories nothing changes.
     result, command = codex(t, "uname", cwd=t.folder)
     assert command == "uname", command
-    assert t.sh(t.options.ours, "bridge", "codex", "uname; exit 3", cwd=t.folder).out == f"{os.uname().sysname}\n"
+    did_not_run(t.sh(t.options.ours, "bridge", "codex", "touch no", cwd=t.folder))
     # The model can choose the folder.
     data = {"cwd": t.folder, "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "make", "workdir": t.ws}}
     changed = t.sh(t.options.ours, "hook", "codex", stdin=json.dumps(data)).json["hookSpecificOutput"]["updatedInput"]
     assert "bridge codex" in changed["command"] and changed["workdir"] == t.ws, changed
     patch = {**data, "cwd": t.ws, "tool_name": "apply_patch"}
     assert t.sh(t.options.ours, "hook", "codex", stdin=json.dumps(patch)).ok().out == ""
+
+
+def test_codex_workdir(t):
+    """A folder that the model names is not a way to this computer."""
+    ready(t)
+    os.makedirs(f"{t.ws}/sub")
+    for workdir in ["sub", f"{t.ws}/sub"]:
+        hook = codex_hook(t, "pwd", workdir=workdir).ok().json["hookSpecificOutput"]
+        assert hook["permissionDecision"] == "allow", hook
+    for workdir in ["/tmp", "..", "/"]:
+        hook = codex_hook(t, "touch no", workdir=workdir).ok().json["hookSpecificOutput"]
+        reason = hook.get("permissionDecisionReason", "")
+        assert hook["permissionDecision"] == "deny" and os.path.realpath(t.ws) in reason and "did not run" in reason, hook
+    did_not_run(t.sh(t.options.ours, "bridge", "codex", "touch no", cwd=t.folder))
+    assert not os.path.exists(f"{t.folder}/no")
+    # Another repository that the user works in.
+    other = f"{t.folder}/other"
+    os.makedirs(other)
+    on_host(other, t, "init", "-q")
+    assert codex_hook(t, "ls", workdir=other).ok().out == ""
+
+
+def test_codex_hook_hangs(t):
+    """Codex runs the command on this computer if a hook takes longer than its time limit."""
+    ready(t)
+    t.stop_daemon()
+    t.write({f"{t.folder}/bin/hangs": "#!/bin/sh\nexec sleep 100\n"})
+    os.chmod(f"{t.folder}/bin/hangs", 0o755)
+    record(t, t.ws, dockerPath=f"{t.folder}/bin/hangs")
+    result = codex_hook(t, "touch no", DCFORGE_WAIT="2")
+    hook = result.ok().json["hookSpecificOutput"]
+    assert result.seconds < 30 and hook["permissionDecision"] == "deny", vars(result)
+    assert "did not run" in hook["permissionDecisionReason"], hook
+    with contextlib.suppress(subprocess.CalledProcessError):
+        subprocess.run(["pkill", "-f", f"{t.folder}/bin/hangs"], check=True)
+
+
+def test_bridge_enters_repository(t):
+    """From a folder that is not in it, where all commands run on this computer."""
+    ready(t)
+    name = os.path.basename(t.ws)
+    env = {"HOME": t.folder}
+    for command in [f"cd {name} && touch no", f"cd ./{name}; touch no", f"cd / && cd '{t.ws}' && touch no", f"(cd {name} && touch no)", f"cd ~/{name} && touch no"]:
+        result = claude(t, command, cwd=t.folder, **env)
+        did_not_run(result)
+        assert "as a separate command first" in result.err, result.err
+        hook = codex_hook(t, command, cwd=t.folder, **env).ok().json["hookSpecificOutput"]
+        assert hook["permissionDecision"] == "deny" and "workdir" in hook["permissionDecisionReason"], hook
+    assert not os.path.exists(f"{t.ws}/no") and not os.path.exists(f"{t.folder}/no")
+    for command, folder in [(f"cd {name}", t.ws), (f"echo cd {name}", t.folder), ("cd bin && true", f"{t.folder}/bin")]:
+        assert claude(t, command, cwd=t.folder, **env).ok().cwd == os.path.realpath(folder), command
+        assert codex_hook(t, command, cwd=t.folder, **env).ok().out == "", command
 
 
 def test_codex_hook_session(t):

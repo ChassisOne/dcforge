@@ -163,6 +163,11 @@ pub fn run(line: &str) -> ExitCode {
             if let Some(workspace) = session::left_workspace(TOOL, &id, &cwd) {
                 return refuse(format!("{cwd} is outside of the repository of this session, {workspace}. The command did not run. Go back with 'cd {}'.", quote(&workspace)));
             }
+            if let Call::Bash(bash) = &call {
+                if let Some(folder) = session::entered(&bash.command, &cwd, TOOL) {
+                    return refuse(format!("{folder} is in a repository with a task environment, but this command would run on the user's computer. The command did not run. Run 'cd {folder}' as a separate command first."));
+                }
+            }
             let name = match &call {
                 Call::Bash(bash) => &bash.shell,
                 _ => line

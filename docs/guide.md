@@ -249,6 +249,7 @@ The container can use the repository of the worktree. So that nothing in it chan
 An empty `hooks`, `worktrees` or `logs` is created in `.git` if it is missing. In a linked worktree, the container has a folder with links instead of the repository's `.git`. It is in `.git/worktrees/<name>/dcforge`, and Git removes it with the worktree. Commits, branches and other daily work are possible as usual, with these limits:
 
 - `git branch -m`, `-u` and `--track`, `git config` and `git remote` fail in the container, because the configuration is read-only. So do `git submodule init`, `update` and `sync`, `git gc`, and `git worktree add`, `move` and `prune`. Run them on the host. Automatic garbage collection is off in the container, with the `GIT_CONFIG_*` environment variables.
+- husky can't set `core.hooksPath` in the container, so `npm install` there does not install its hooks, and commits run none. Run `npx husky` on the host, in each worktree.
 - Commits in the container are not signed, as your key is on the host. To sign them later, use for example `git rebase --force-rebase <base>` there.
 - With Docker Compose, only the dev container has these mounts, not other services that mount the repository.
 - Branches of other tasks, `packed-refs` and objects are shared and writable. The container can also leave files like `config.lock` behind, which Git on the host then complains about.
@@ -257,7 +258,7 @@ An empty `hooks`, `worktrees` or `logs` is created in `.git` if it is missing. I
 
 For that, dcforge starts a container for a moment, from an image of Debian with a fixed digest. `task up` pulls it once. The container has no network and none of your files, but the rights to change the mounts of the dev container (`SYS_ADMIN`, `SYS_PTRACE` and `SYS_CHROOT`, without AppArmor). If the image can't be pulled, for example offline, everything else works, and `task up`, `task exec` and commands of agents warn when a file is not protected anymore. `task pause` and then `task resume` protect it again.
 
-- On Linux, files that root creates in the container belong to root on the host too. Git on the host then can't change them. `task up` warns about that: set `remoteUser` to another user.
+- On Linux, files that root creates in the container belong to root on the host too. Git on the host then can't change them. `task up` warns about that: set `remoteUser` to another user. Git older than 2.38 in the container also refuses the worktree as root.
 - With Docker Compose, only the dev container has these mounts, not other services that mount the repository.
 - Branches of other tasks, `packed-refs` and objects are shared and writable. The container can also leave files like `config.lock` behind, which Git on the host then complains about.
 
@@ -275,7 +276,7 @@ Docker Compose configurations need Docker Compose 2.24.4 or later, because only 
 
 ## Coding agents
 
-Claude Code and Codex run on your computer and edit files there. dcforge lets them run their shell commands in the environment of the worktree they work in. Your settings, logins, permission rules and sandboxes stay as they are.
+Claude Code and Codex run on your computer and edit files there. dcforge lets them run their shell commands in the environment of the worktree they work in. Your settings, logins and permission rules stay as they are.
 
 ```sh
 cd app
@@ -297,15 +298,15 @@ To try it for one session without changing settings, use `dcforge task run -- cl
 | `integrate codex` | `~/.codex/hooks.json`: hooks for `SessionStart` and `PreToolUse` | The same in `.codex/hooks.json`, and `.codex/environments/environment.toml` for the Codex app |
 | `integrate orca` | Nothing. Orca starts Claude Code and Codex, which use their own settings | `orca.yaml` with scripts that create the environment of a new workspace, and remove it with the workspace |
 
-- The first two also set `dcforge.tasks` in the configuration of the repository, and write a record in `~/.config/dcforge`. A repository needs both, on each computer. The other repositories are not affected, although the settings are for all of them. After you move a repository, run `integrate` again.
+- The first two also set `dcforge.tasks` in the configuration of the repository, and write a record in `~/.config/dcforge`. A repository needs both, on each computer. The other repositories are not affected, although the settings are for all of them. After you move a repository, run `integrate` again. They are also for each tool: in a repository that is only integrated for Claude Code, commands of Codex run on your computer.
 - `--shared` is for teams: commit the files. They do nothing but give a hint to people without dcforge, or who have not run `integrate` themselves.
-- `--remove` takes back exactly what was added, also together with `--shared`. The settings of the user stay as long as another repository needs them. A script and backups of the changed settings stay in `~/.config/dcforge`, as open sessions still need the script.
+- `--remove` takes back exactly what was added, also together with `--shared`. The settings of the user stay as long as another repository needs them. The script `claude-bridge` stays in `~/.config/dcforge`, as open sessions still need it.
 - If `CLAUDE_CODE_SHELL_PREFIX` has another value already, nothing is changed, as there can only be one.
 - `CLAUDE_CONFIG_DIR`, `CODEX_HOME` and `DCFORGE_CONFIG_DIR` select other folders.
 
 **Codex:** start `codex` once after `integrate codex`, and trust the two hooks of dcforge with `/hooks`. Until then Codex ignores them, and **its commands run on your computer**. `dcforge doctor` shows that as an error. The hook replaces the command that Codex wants to run. As Codex would check its rules only for the replacement, dcforge checks yours before: what they forbid is refused, and so is what needs your approval, because a hook can't ask for it.
 
-**Sandboxes:** commands reach the environment through files in `/tmp/dcforge-<uid>`. The sandbox of Codex can write there by default. `integrate claude` allows that folder if the sandbox is on, and says so. If you turn it on later, run it again. In a read-only sandbox, commands are refused.
+**Sandboxes:** commands reach the environment through files in `/tmp/dcforge-<uid>`. The sandbox of Codex can write there by default. `integrate claude` allows that folder if the sandbox is on, and says so. If you turn it on later, run it again. In a read-only sandbox, commands are refused. **Commands in the container are not in the sandbox of the tool.** They have the network and the files of the container, also if the sandbox would block that on your computer. Commands on your computer stay in it.
 
 ### Which commands run on your computer
 
@@ -323,6 +324,7 @@ An entry is the beginning of a command, and `...` stands for the list above. A c
 - What can't be separated is refused, with a message that the agent understands: a pipe between a command of each side, loops and functions with both, or `bash -c "git push"`.
 - `git log | head` and `gh pr list | jq .` run on one side, as such filters work the same on both.
 - Of `dcforge`, agents can run `task up`, `task ports`, `task list` and `doctor`. `task rm`, `task gc` and `task pause` could remove or stop the work of other agents, `integrate` changes your settings, and `task run` starts another agent, so these are only for you.
+- A session that began in the repository can't run commands in other folders of your computer such as `/tmp`, only in other repositories. If a session began elsewhere, `cd app && npm test` is refused, as it would run on the host. `cd app` has to be a command of its own.
 - A command never runs on the host instead because the environment is missing or broken. It fails, and says why.
 - `$HOME`, `/tmp`, programs and the user are those of the container. A file that a command writes to `/tmp` is not visible for the tools of the agent, which read files on the host. `/tmp` of commands on the host is another one too. Variables in Claude Code's `CLAUDE_ENV_FILE` are only set for commands on the host.
 - A server that an agent starts in the background keeps running in the container. `dcforge task ports` shows the ports of the configuration, others are only reachable in the container.

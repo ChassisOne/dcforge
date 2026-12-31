@@ -8,9 +8,10 @@ use crate::error::{Error, Result};
 use crate::integrate::repos::Enabled;
 use crate::paths;
 use serde_json::{json, Value};
-use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 const TOOL: &str = "codex";
 const BLOCKED: &str = "Codex's read-only sandbox blocks the task environment. The command did not run. If the sandbox is not read-only, 'dcforge doctor' shows what is missing.";
@@ -236,6 +237,8 @@ pub fn before_command(input: &Value) -> Option<Value> {
         .map_or(folder, |folder| folder.to_string_lossy().into_owned());
     let result = match session::enabled(&folder, TOOL) {
         Enabled::Yes(repo) => {
+            // What follows can wait for Docker.
+            deny_in_time();
             let program = std::env::current_exe();
             let program = program.map_or("dcforge".into(), |p| p.to_string_lossy().into_owned());
             let hook = Hook {
@@ -251,8 +254,23 @@ pub fn before_command(input: &Value) -> Option<Value> {
         Enabled::Broken(text) if input["tool_name"] == "Bash" => {
             HookResult::Deny(with_result(&text))
         }
+        Enabled::No if input["tool_name"] == "Bash" => {
+            let command = input["tool_input"]["command"].as_str().unwrap_or_default();
+            would_leave(input, &folder, command).map_or(HookResult::Nothing, HookResult::Deny)
+        }
         _ => HookResult::Nothing,
     };
+    // If the time was up, the other thread has answered and ends the process.
+    if HAS_ANSWER.swap(true, Ordering::SeqCst) {
+        loop {
+            std::thread::park();
+        }
+    }
+    output(&result)
+}
+
+/// The answer to Codex. None if it should go on as without us.
+fn output(result: &HookResult) -> Option<Value> {
     let decision = match result {
         HookResult::Nothing => return None,
         HookResult::Rewrite(input) => json!({
@@ -269,16 +287,53 @@ pub fn before_command(input: &Value) -> Option<Value> {
     Some(json!({"hookSpecificOutput": decision}))
 }
 
+static HAS_ANSWER: AtomicBool = AtomicBool::new(false);
+
+/// Codex runs the command on the host if the hook takes longer than its time limit of 60 seconds.
+fn deny_in_time() {
+    let wait = std::env::var("DCFORGE_WAIT")
+        .ok()
+        .and_then(|w| w.parse().ok());
+    let wait = Duration::from_secs(wait.unwrap_or(45).min(45));
+    std::thread::spawn(move || {
+        std::thread::sleep(wait);
+        if HAS_ANSWER.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let text = "dcforge: The task environment does not answer, or is still starting. The command did not run. Try again in a minute. If that doesn't help, the user can run 'dcforge doctor'.";
+        println!(
+            "{}",
+            output(&HookResult::Deny(text.into())).unwrap_or_default()
+        );
+        std::process::exit(0);
+    });
+}
+
+/// Why a command that would run on the host doesn't, although the folder is not enabled.
+fn would_leave(input: &Value, folder: &str, command: &str) -> Option<String> {
+    if let Some(entered) = session::entered(command, folder, TOOL) {
+        return Some(format!("dcforge: {entered} is in a repository with a task environment, but this command would run on the user's computer. The command did not run. Set workdir to that folder instead of using 'cd'."));
+    }
+    let cwd = std::fs::canonicalize(input["cwd"].as_str()?).ok()?;
+    let repo = match session::enabled(&cwd.to_string_lossy(), TOOL) {
+        Enabled::Yes(repo) => repo,
+        _ => return None,
+    };
+    let is_in_other = crate::worktree::repository(folder).is_some();
+    (!is_in_other).then(|| format!("dcforge: {folder} is outside of the repository of this session, {}. The command did not run. Use a workdir in it. With 'cd', the command can use other folders of the container.", repo.root))
+}
+
 /// `dcforge bridge codex`, in the sandbox of Codex.
 pub fn run(command: &str) -> ExitCode {
     let cwd = paths::cwd();
     match session::enabled(&cwd, TOOL) {
         Enabled::Yes(_) => {}
         Enabled::Broken(text) => return refuse(text),
+        // The hook only starts this for folders that are enabled.
         Enabled::No => {
-            let shell = shell();
-            let e = Command::new(&shell).args(["-lc", command]).exec();
-            return refuse(format!("'{shell}' can't be started: {e}"));
+            return refuse(format!(
+                "{cwd} is not in a repository that uses task environments."
+            ))
         }
     }
     let request = Request {

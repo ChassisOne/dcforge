@@ -42,6 +42,26 @@ pub fn enabled(cwd: &str, tool: &str) -> Enabled {
     enabled
 }
 
+/// The first folder that a command changes to in which its other commands belong in an environment,
+/// although it starts in a folder where they don't. They would run on the host.
+pub fn entered(command: &str, cwd: &str, tool: &str) -> Option<String> {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let mut cwd = cwd.to_owned();
+    for folder in place::entered_folders(command) {
+        let path = match folder.strip_prefix('~') {
+            Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("{home}{rest}"),
+            _ => folder.clone(),
+        };
+        cwd = crate::paths::resolve(&cwd, &path);
+        let real = std::fs::canonicalize(&cwd);
+        let real = real.map_or_else(|_| cwd.clone(), |p| p.to_string_lossy().into_owned());
+        if !matches!(enabled(&real, tool), Enabled::No) {
+            return Some(folder);
+        }
+    }
+    None
+}
+
 /// The name of the file. None if the ID could lead to another folder.
 fn file_name(tool: &str, id: &str) -> Option<String> {
     let is_plain = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';

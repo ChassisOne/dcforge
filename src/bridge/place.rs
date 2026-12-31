@@ -131,6 +131,32 @@ pub fn simple_commands(command: &str) -> Option<Vec<Vec<String>>> {
     Some(commands).filter(|c: &Vec<_>| !c.is_empty())
 }
 
+/// The folders that a command changes to, if it also has other commands.
+pub fn entered_folders(command: &str) -> Vec<String> {
+    fn add<'a>(list: &'a List, commands: &mut Vec<&'a Command>) {
+        for segment in &list.segments {
+            commands.extend(&segment.commands);
+            segment.nested.iter().for_each(|list| add(list, commands));
+        }
+    }
+    // The parser does not know subshells.
+    let inner = command.trim().strip_prefix('(');
+    let inner = inner.and_then(|text| text.strip_suffix(')'));
+    let Ok(list) = parse(inner.unwrap_or(command)) else {
+        return Vec::new();
+    };
+    let mut commands = Vec::new();
+    add(&list, &mut commands);
+    if commands.len() < 2 {
+        return Vec::new();
+    }
+    let folder = |command: &&Command| match command.words()[..] {
+        ["cd" | "pushd", folder, ..] => Some(folder.to_owned()),
+        _ => None,
+    };
+    commands.iter().filter_map(folder).collect()
+}
+
 struct Rules<'a> {
     host: &'a [String],
 }

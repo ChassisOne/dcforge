@@ -475,7 +475,9 @@ fn plain_value(value: &str) -> String {
 }
 
 /// `containerEnv` entries that turn off what writes to the parts of `.git` that are read-only:
-/// automatic gc and maintenance, and that new branches track remote ones. They come after those that `env` already has.
+/// automatic gc and maintenance, and that new branches track remote ones. On Linux the workspace
+/// belongs to the user of the host, so Git would refuse it for another one, such as root. They come
+/// after those that `env` already has.
 pub fn git_env(env: &Obj) -> Vec<(String, String)> {
     const COUNT: &str = "GIT_CONFIG_COUNT";
     let count = env.get(COUNT).map(to_js_string);
@@ -485,6 +487,7 @@ pub fn git_env(env: &Obj) -> Vec<(String, String)> {
         ("gc.auto", "0"),
         ("maintenance.auto", "false"),
         ("branch.autoSetupMerge", "false"),
+        ("safe.directory", "*"),
     ] {
         entries.push((format!("GIT_CONFIG_KEY_{count}"), key.to_owned()));
         entries.push((format!("GIT_CONFIG_VALUE_{count}"), value.to_owned()));
@@ -858,14 +861,16 @@ mod tests {
             ("GIT_CONFIG_VALUE_1", "false"),
             ("GIT_CONFIG_KEY_2", "branch.autoSetupMerge"),
             ("GIT_CONFIG_VALUE_2", "false"),
-            ("GIT_CONFIG_COUNT", "3"),
+            ("GIT_CONFIG_KEY_3", "safe.directory"),
+            ("GIT_CONFIG_VALUE_3", "*"),
+            ("GIT_CONFIG_COUNT", "4"),
         ]);
         assert_eq!(env(json!({})), expected);
         for count in [json!("1"), json!(1)] {
             let after = env(json!({"GIT_CONFIG_COUNT": count}));
             assert_eq!(after[0].0, "GIT_CONFIG_KEY_1");
             assert_eq!(after[2].0, "GIT_CONFIG_KEY_2");
-            assert_eq!(after[6], ("GIT_CONFIG_COUNT".into(), "4".into()));
+            assert_eq!(after[8], ("GIT_CONFIG_COUNT".into(), "5".into()));
         }
     }
 }

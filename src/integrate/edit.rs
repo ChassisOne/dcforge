@@ -335,10 +335,22 @@ fn apply_to<'a>(path: &str, changes: impl Iterator<Item = &'a Change>, backup: &
     Ok(())
 }
 
+/// Where the links lead, also if nothing is there yet.
+fn follow(path: &str) -> String {
+    let mut path = path.to_owned();
+    for _ in 0..40 {
+        let Ok(next) = std::fs::read_link(&path) else {
+            break;
+        };
+        path = paths::resolve(paths::dirname(&path), &next.to_string_lossy());
+    }
+    let real = std::fs::canonicalize(&path);
+    real.map_or(path, |p| p.to_string_lossy().into_owned())
+}
+
 /// Others see the old or the new file. Links stay.
 fn replace(path: &str, old: Option<&str>, new: Option<&str>) -> Result<()> {
-    let real = std::fs::canonicalize(path);
-    let real = real.map_or_else(|_| path.to_owned(), |p| p.to_string_lossy().into_owned());
+    let real = follow(path);
     if std::fs::read_to_string(&real).ok().as_deref() != old {
         return Err(Error::described(format!(
             "Another program changed '{path}' at the same time. Try again."
@@ -481,6 +493,22 @@ mod tests {
             std::fs::read_dir(setup.path("dotfiles")).unwrap().count(),
             1
         );
+    }
+
+    /// The folder of the link can be on a drive that is not there, or its file comes later.
+    #[test]
+    fn keeps_links_to_nothing() {
+        let setup = Setup::new(None);
+        std::os::unix::fs::symlink("dotfiles/first", setup.file()).unwrap();
+        std::fs::create_dir(setup.path("dotfiles")).unwrap();
+        std::os::unix::fs::symlink("real.json", setup.path("dotfiles/first")).unwrap();
+        let is_link = |path: &str| std::fs::symlink_metadata(path).unwrap().is_symlink();
+        setup.apply(&setup.add("a", json!(1)));
+        let real = setup.path("dotfiles/real.json");
+        assert!(is_link(&setup.file()) && std::fs::metadata(&real).unwrap().is_file());
+        setup.remove();
+        assert!(is_link(&setup.file()) && !std::path::Path::new(&real).exists());
+        assert!(is_link(&setup.path("dotfiles/first")));
     }
 
     #[test]
