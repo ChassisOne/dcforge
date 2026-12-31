@@ -16,7 +16,7 @@ import termios
 import time
 
 from run import Skip
-from task_tests import in_terminal, labels, on_host, start, task_exec
+from task_tests import in_terminal, labels, needs_helper, on_host, start, task_exec
 from worktree_tests import repository
 
 TASK = "dev.dcforge.task"
@@ -264,6 +264,8 @@ def test_channel_marker_removed(t):
 
 def test_channel_docker_settings(t):
     """The daemon uses the Docker of the record, and hears of changes."""
+    if t.podman:
+        raise Skip("podman does not use DOCKER_HOST")
     ready(t)
     channel(t, "true").ok()
     record(t, t.ws, dockerHost="unix:///dcforge-x-none.sock")
@@ -389,6 +391,7 @@ def test_channel_container_replaced(t):
 
 def test_channel_protects_git(t):
     """The daemon finds files that Git on the host replaces."""
+    needs_helper(t)
     main = repository(t)
     t.ws, tree = main, t.ws
     t.image()

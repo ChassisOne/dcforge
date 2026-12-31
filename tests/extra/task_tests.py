@@ -641,7 +641,14 @@ def check_restored(t, change, *paths, rounds=1):
         task_exec(t, t.ws, f"kill -0 {sleep}")
 
 
+def needs_helper(t):
+    """Each container of rootless Podman has mounts that others can't change, so there is only the warning."""
+    if t.podman and t.docker("info", "--format", "{{.Host.Security.Rootless}}") == "true":
+        raise Skip("rootless Podman can't protect files again")
+
+
 def test_task_git_restored_in_main(t):
+    needs_helper(t)
     main = repository(t)
     t.ws = main
     t.image(remoteUser="dev")
@@ -665,6 +672,7 @@ def submodule_case(t):
 
 
 def test_task_git_restored_submodule(t):
+    needs_helper(t)
     main = submodule_case(t)
     t.image(remoteUser="dev")
     t.cli("task up").ok()
@@ -679,6 +687,7 @@ def replace_same(path):
 
 
 def test_task_git_restored_pointers(t):
+    needs_helper(t)
     main = repository(t)
     on_host(main, t, "config", "extensions.worktreeConfig", "true")
     t.image(remoteUser="dev")
@@ -696,6 +705,7 @@ def test_task_git_restored_pointers(t):
 
 def test_task_git_restore_tampered(t):
     """Neither programs of the container nor those of its image run with more rights."""
+    needs_helper(t)
     main = repository(t)
     t.ws = main
     files = {name: f"#!/bin/busybox sh\n/bin/busybox grep CapEff /proc/self/status >> /ran\nexec /bin/busybox {name} \"$@\"\n"
