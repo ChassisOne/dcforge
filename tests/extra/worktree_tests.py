@@ -26,6 +26,8 @@ def state(main):
     for folder, folders, names in os.walk(os.path.join(main, ".git")):
         if "logs" in folders:
             folders.remove("logs")
+        if os.path.basename(folder) == "dcforge":  # The links for tasks.
+            continue
         for name in names:
             if name in ["config", "commondir", "gitdir", "HEAD", "locked"]:
                 with open(os.path.join(folder, name)) as f:

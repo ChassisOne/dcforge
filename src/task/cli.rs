@@ -1,7 +1,7 @@
 //! The commands of `dcforge task`.
 
 use super::state::{self, TaskState};
-use super::{ports, Task, TaskLock, TASK_LABEL, WORKSPACE_LABEL};
+use super::{git_view, ports, Task, TaskLock, TASK_LABEL, WORKSPACE_LABEL};
 use crate::cli::{
     exec_exit_code, exit_code, fail, log_error, log_start, print_result, result, up_options, Found,
 };
@@ -96,6 +96,7 @@ fn docker(args: &Args, task: Option<&Task>) -> Docker {
 /// `up` for the task. The caller has its lock.
 fn task_up(task: &Task, args: &Args, docker: &Docker, oci: &oci::Client) -> Result<up::Success> {
     host_share::check_workspace(&task.workspace, docker)?;
+    git_view::update(&task.workspace)?;
     let mut options = up_options(args, task.location(), Obj::new());
     options.container = container_options(args);
     options.id_labels = Some(task.id_labels());

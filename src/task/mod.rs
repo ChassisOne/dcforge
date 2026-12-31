@@ -3,6 +3,7 @@
 
 pub mod cli;
 pub mod compose;
+pub mod git_view;
 pub mod names;
 pub mod ports;
 pub mod state;

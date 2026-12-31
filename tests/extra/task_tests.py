@@ -562,6 +562,7 @@ def test_task_git_main_checkout(t):
 def test_task_git_replaced_on_host(t):
     """Git replaces its files instead of writing to them, which takes the mounts over them away."""
     main = repository(t)
+    t.ws = main
     t.image(remoteUser="dev")
     first = t.cli("task up").ok()
     config = f"{git_folders(main)[0]}/config"
@@ -576,8 +577,123 @@ def test_task_git_replaced_on_host(t):
         assert replaced in err and config in err and "task pause" in err, err
     t.cli("task pause").ok()
     assert replaced not in t.cli("task resume").ok().err
-    check_read_only(t, config)
+    check_read_only(t, ".git/config")
     assert task_exec(t, t.ws, f"{TASK_GIT} config dcforge-test.x") == "1"
+
+
+def on_host(main, t, *args):
+    return t.sh("git", *HOST_GIT, "-C", main, *args, check=True).out
+
+
+def git_view_case(t):
+    """A repository with a remote and a worktree, and the environment of the worktree."""
+    main = repository(t)
+    remote = os.path.join(t.folder, "remote.git")
+    t.sh("git", "init", "-q", "--bare", remote, check=True)
+    on_host(main, t, "remote", "add", "origin", remote)
+    on_host(main, t, "push", "-q", "origin", "HEAD:refs/heads/feat")
+    on_host(main, t, "fetch", "-q", "origin")
+    on_host(main, t, "branch", "packed-old")
+    on_host(main, t, "pack-refs", "--all")
+    t.image(remoteUser="dev")
+    t.cli("task up").ok()
+    return main
+
+
+def test_task_git_view_survives_host(t):
+    main = git_view_case(t)
+    common, _ = git_folders(main)
+    for args in [["config", "a.b", "c"], ["remote", "add", "r2", "/x"], ["push", "-qu", "origin", "HEAD"], ["pack-refs", "--all"],
+                 ["gc", "-q"], ["fetch", "-q", "origin"]]:
+        on_host(main, t, *args)
+        time.sleep(1.2)  # macOS: The virtual machine caches files for a second.
+        for script in [f"{TASK_GIT} config core.fsmonitor evil", f"echo x >> {common}/config", f"echo > /tmp/c; mv -f /tmp/c {common}/config",
+                       f"touch {common}/hooks/pre-commit", f"echo x > {common}/commondir", f"touch {common}/config.worktree"]:
+            result = t.cli("task exec", "--", "sh", "-c", script)
+            assert result.code and ("ead-only" in result.err or "busy" in result.err or "could not lock" in result.err), f"{args} {script}: {result.err}"
+        with open(f"{common}/config") as f:
+            assert task_exec(t, t.ws, f"cat {common}/config") == f.read().strip()
+    assert "evil" not in on_host(main, t, "config", "--list")
+
+
+# What people and agents do every day.
+DAILY = """status --porcelain
+log --oneline -3
+diff --stat
+commit -q --allow-empty -m x
+commit -q --amend --allow-empty -m y
+branch b1
+branch -D b1
+branch -D packed-old
+tag t1
+tag -d t1
+switch -q -c topic
+commit -q --allow-empty -m topic
+switch -q side
+merge -q --no-ff -m m topic
+switch -q -c pick HEAD~1
+cherry-pick --allow-empty topic
+switch -q -c reb HEAD~1
+commit -q --allow-empty -m r
+rebase -q topic
+switch -q side
+stash -q
+stash pop -q
+reset -q --hard HEAD
+commit -q -m change file
+revert --no-edit HEAD
+pack-refs --all
+worktree list
+fetch -q origin""".split("\n")
+
+
+def test_task_git_view_daily(t):
+    main = git_view_case(t)
+    lines = [f"{TASK_GIT} {line} > /dev/null || {{ echo 'failed: {line}'; exit 1; }}" for line in DAILY[:-1]]
+    for name in ["stash -q", "-m change"]:
+        lines.insert(next(i for i, line in enumerate(lines) if name in line), "echo changed >> file")
+    result = t.cli("task exec", "--", "sh", "-c", "\n".join(lines))
+    assert result.code == 0, result.out + result.err
+    refs = task_exec(t, t.ws, f"{TASK_GIT} for-each-ref; {TASK_GIT} rev-parse HEAD")
+    host = on_host(t.ws, t, "for-each-ref") + on_host(t.ws, t, "rev-parse", "HEAD")
+    assert refs == host.strip() and "packed-old" not in refs, f"{refs}\n{host}"
+    on_host(main, t, "fsck", "--no-dangling")
+
+
+def test_task_git_view_remote_branch(t):
+    git_view_case(t)
+    task_exec(t, t.ws, f"{TASK_GIT} switch -q -c x origin/feat")
+    assert on_host(t.ws, t, "branch", "--show-current").strip() == "x"
+
+
+def test_task_git_view_worktree_remove(t):
+    main = git_view_case(t)
+    _, own = git_folders(main)
+    assert os.path.isdir(f"{own}/dcforge")
+    on_host(main, t, "worktree", "remove", "--force", t.ws)
+    assert not os.path.exists(own)
+
+
+def test_task_git_view_merge_from_host(t):
+    git_view_case(t)
+    for branch in ["one", "two"]:
+        on_host(t.ws, t, "switch", "-q", "-c", branch, "side")
+        t.write({"file": f"{branch}\n"})
+        on_host(t.ws, t, "commit", "-qam", branch)
+    assert t.sh("git", *HOST_GIT, "-C", t.ws, "merge", "one").code == 1
+    time.sleep(1.2)
+    task_exec(t, t.ws, f"echo both > file && {TASK_GIT} commit -qam merged")
+    assert len(on_host(t.ws, t, "log", "-1", "--format=%P").split()) == 2
+
+
+def test_task_git_worktree_config_later(t):
+    """The host can turn on `extensions.worktreeConfig` while the environment runs."""
+    main = repository(t)
+    t.image(remoteUser="dev")
+    t.cli("task up").ok()
+    on_host(main, t, "config", "extensions.worktreeConfig", "true")
+    time.sleep(1.2)
+    check_read_only(t, f"{git_folders(main)[1]}/config.worktree")
 
 
 def test_task_git_prune_in_container(t):

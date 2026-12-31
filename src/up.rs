@@ -402,11 +402,10 @@ impl Up<'_> {
         let mut repository = None;
         if let Some(root) = self.worktree_root() {
             let added = worktree::configured(&merged, &self.options.mounts);
-            let mut mounts = worktree::service_mounts(service, added);
+            let mounts = worktree::service_mounts(service, added);
             repository = worktree::common_dir_mount(root, &mounts, self.log());
             if self.options.task.is_some() {
-                mounts.extend(repository.clone());
-                protected = worktree::protected_mounts(root, &mounts)?;
+                (repository, protected) = protect(root, mounts, repository)?;
             }
         }
         if self.options.task.is_some() {
@@ -712,15 +711,13 @@ impl Up<'_> {
             let mounts = own.mount.iter().chain(&additional);
             let mounts = mounts.chain(worktree::configured(merged, &self.options.mounts));
             let mounts = worktree::single_mounts(mounts, run_args);
-            let repository = worktree::common_dir_mount(root, &mounts, self.log());
-            if let Some(mount) = &repository {
-                add(&["--mount", &mount.arg()]);
-            }
+            let mut repository = worktree::common_dir_mount(root, &mounts, self.log());
+            let mut protected = Vec::new();
             if self.options.task.is_some() {
-                let mounts: Vec<_> = mounts.into_iter().chain(repository).collect();
-                for mount in worktree::protected_mounts(root, &mounts)? {
-                    add(&["--mount", &mount.arg()]);
-                }
+                (repository, protected) = protect(root, mounts, repository)?;
+            }
+            for mount in repository.iter().chain(&protected) {
+                add(&["--mount", &mount.arg()]);
             }
         }
         for label in self.id_labels.iter().chain(&self.task_labels()) {
@@ -829,6 +826,17 @@ impl Up<'_> {
         }
         available
     }
+}
+
+/// The mounts that protect the repository, and its own mount unless they have something else there.
+fn protect(
+    root: &str,
+    mounts: Vec<worktree::Mount>,
+    repository: Option<worktree::Mount>,
+) -> Result<(Option<worktree::Mount>, Vec<worktree::Mount>)> {
+    let protected = worktree::protected_mounts(root, &mounts)?;
+    let is_replaced = |r: &worktree::Mount| protected.iter().any(|p| p.target == r.target);
+    Ok((repository.filter(|r| !is_replaced(r)), protected))
 }
 
 /// Adds settings for Git in a task after those of the configuration, or of the service.

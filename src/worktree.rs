@@ -5,6 +5,7 @@ use crate::error::Result;
 use crate::js::{get_str, to_js_string, Obj};
 use crate::log::{Level, Log};
 use crate::paths;
+use crate::task::git_view;
 use serde_json::Value;
 use std::path::Path;
 
@@ -122,17 +123,17 @@ pub fn service_mounts<'a>(service: &Obj, added: impl Iterator<Item = &'a Value>)
 
 /// A linked worktree on the host.
 #[derive(Debug, PartialEq)]
-struct Worktree {
-    folder: String,
+pub(crate) struct Worktree {
+    pub(crate) folder: String,
     /// The path of its data in the repository, as `.git` has it.
     git_dir: String,
     /// The path from there to the repository's `.git` folder.
-    common_dir: String,
+    pub(crate) common_dir: String,
 }
 
 impl Worktree {
     /// The worktree that a folder is in. Submodules also have a file `.git`, but no `commondir`.
-    fn find(folder: &str) -> Option<Self> {
+    pub(crate) fn find(folder: &str) -> Option<Self> {
         let folder = Path::new(folder)
             .ancestors()
             .find(|f| f.join(".git").exists())?;
@@ -148,6 +149,11 @@ impl Worktree {
         })
     }
 
+    /// Its data in the repository.
+    pub(crate) fn own_dir(&self) -> String {
+        Self::host_path(&self.folder, &self.git_dir)
+    }
+
     /// Relative paths start where the folder really is.
     fn host_path(folder: &str, git_dir: &str) -> String {
         let real = std::fs::canonicalize(folder);
@@ -156,7 +162,7 @@ impl Worktree {
     }
 
     /// The mount that lets Git find the repository from where the container has the worktree.
-    fn mount(&self, mounts: &[Mount]) -> Option<Mount> {
+    pub(crate) fn mount(&self, mounts: &[Mount]) -> Option<Mount> {
         let container_folder = mounts.iter().rev().find_map(|m| m.map(&self.folder))?;
         let common = |git_dir: &str| paths::resolve(git_dir, &self.common_dir);
         let mount = Mount {
@@ -222,8 +228,10 @@ pub fn repository(workspace_root: &str) -> Option<(String, String)> {
 }
 
 /// Mounts over the repository's `.git` so that the container can't plant what Git on the host runs
-/// or follows. Read-only and read-write mounts nest: the whole `worktrees` folder is read-only, this
-/// task's own entry is read-write again, its pointer files read-only again.
+/// or follows. They nest, and each comes after those around it.
+///
+/// For a linked worktree they include the repository itself, see `git_view`. This task's own entry
+/// in `worktrees` is read-write there, its pointer files read-only again.
 ///
 /// `mounts` are those of the container, as for `common_dir_mount`. May create an empty `hooks` or
 /// `worktrees` folder, or an empty `config.worktree` file, on the host so they can be mounted.
@@ -232,27 +240,50 @@ pub fn protected_mounts(workspace_root: &str, mounts: &[Mount]) -> Result<Vec<Mo
         return Ok(Vec::new());
     };
     let pointer = format!("{folder}/.git");
-    let own = Worktree::find(&folder).map(|w| Worktree::host_path(&w.folder, &w.git_dir));
-    let mut protection = Protection::new(mounts);
-    let has_worktree_config = protection.git_dir(&common)?;
+    let own = Worktree::find(&folder).map(|w| w.own_dir());
+    let view = git_view::git_view(workspace_root, mounts)?;
+    // With what the view adds, as the paths below are in it.
+    let repositories = view
+        .iter()
+        .flatten()
+        .filter(|m| m.target != git_view::PACKED);
+    let own_view = own.as_ref().map(|own| git_view::folder(own));
+    let repositories = repositories.filter(|m| Some(&m.source) == own_view.as_ref());
+    let repositories = repositories.map(|m| Mount {
+        source: common.clone(),
+        ..m.clone()
+    });
+    let mounts: Vec<_> = mounts.iter().cloned().chain(repositories).collect();
+    let mut protection = Protection::new(&mounts);
+    if let Some(view) = &view {
+        protection.added.extend(view.iter().cloned());
+    } else {
+        protection.git_dir(&common)?;
+    }
     if Path::new(&pointer).is_file() {
         protection.add(&pointer, true);
     }
-    let worktrees = format!("{common}/worktrees");
-    protection.add_folder(&worktrees)?;
+    if view.is_none() {
+        protection.add_folder(&format!("{common}/worktrees"))?;
+    }
     if let Some(own) = &own {
         protection.add(own, false);
         for name in ["commondir", "gitdir"] {
             protection.add(&format!("{own}/{name}"), true);
         }
-        if has_worktree_config {
-            protection.add_file(&format!("{own}/config.worktree"))?;
+        protection.add_file(&format!("{own}/config.worktree"))?;
+        if view.is_some() {
+            protection.add(&git_view::folder(own), true);
         }
         protection.add_back_pointer(&pointer, own);
     }
-    protection.modules(&format!("{common}/modules"))?;
+    if view.is_none() {
+        protection.modules(&format!("{common}/modules"))?;
+    }
     if let Some(own) = &own {
         protection.modules(&format!("{own}/modules"))?;
+    }
+    if let (Some(_), None) = (&own, &view) {
         // Of the main worktree. Files that do not exist are not necessary for Git.
         for name in ["HEAD", "index"] {
             let path = format!("{common}/{name}");
@@ -307,13 +338,13 @@ fn exists(path: &str) -> bool {
 }
 
 /// Collects the mounts over those of the container.
-struct Protection {
+pub(crate) struct Protection {
     mounts: Vec<Mount>,
     added: Vec<Mount>,
 }
 
 impl Protection {
-    fn new(mounts: &[Mount]) -> Self {
+    pub(crate) fn new(mounts: &[Mount]) -> Self {
         // The paths of the repository do not have links, those of mounts could.
         let real = |mount: &Mount| {
             let source = std::fs::canonicalize(&mount.source);
@@ -330,7 +361,7 @@ impl Protection {
     }
 
     /// Everywhere where the container has the path.
-    fn targets(&self, path: &str) -> Vec<String> {
+    pub(crate) fn targets(&self, path: &str) -> Vec<String> {
         let real = std::fs::canonicalize(path);
         let real = real.map_or_else(|_| path.to_owned(), |p| p.to_string_lossy().into_owned());
         let mut found = Vec::new();
@@ -401,24 +432,15 @@ impl Protection {
         Ok(())
     }
 
-    /// What Git runs and reads in a `.git` folder, or in that of a submodule. Returns whether
-    /// there is a configuration for each worktree.
-    fn git_dir(&mut self, path: &str) -> Result<bool> {
+    /// What Git runs and reads in a `.git` folder, or in that of a submodule. Git only reads
+    /// `config.worktree` with an extension, which the host can turn on at any time.
+    fn git_dir(&mut self, path: &str) -> Result<()> {
         self.add_folder(&format!("{path}/hooks"))?;
         let config = format!("{path}/config");
-        let text = std::fs::read_to_string(&config).unwrap_or_default();
         if exists(&config) {
             self.add(&config, true);
         }
-        let value = config_value(&text, "extensions", "worktreeconfig");
-        let is_on = value.is_some_and(|v| {
-            let v = v.to_lowercase();
-            matches!(v.as_str(), "true" | "yes" | "on") || v.parse::<i64>().is_ok_and(|n| n != 0)
-        });
-        if is_on {
-            self.add_file(&format!("{path}/config.worktree"))?;
-        }
-        Ok(is_on)
+        self.add_file(&format!("{path}/config.worktree"))
     }
 
     /// The submodules in a folder, whose names can have slashes, and those of the submodules.
@@ -487,14 +509,18 @@ fn plain_value(value: &str) -> String {
     text.trim_end().to_owned()
 }
 
-/// `containerEnv` entries that turn off automatic gc and maintenance, which would fail for each
-/// commit where parts of `.git` are read-only. They come after those that `env` already has.
+/// `containerEnv` entries that turn off what writes to the parts of `.git` that are read-only:
+/// automatic gc and maintenance, and that new branches track remote ones. They come after those that `env` already has.
 pub fn git_env(env: &Obj) -> Vec<(String, String)> {
     const COUNT: &str = "GIT_CONFIG_COUNT";
     let count = env.get(COUNT).map(to_js_string);
     let mut count: usize = count.and_then(|c| c.trim().parse().ok()).unwrap_or(0);
     let mut entries = Vec::new();
-    for (key, value) in [("gc.auto", "0"), ("maintenance.auto", "false")] {
+    for (key, value) in [
+        ("gc.auto", "0"),
+        ("maintenance.auto", "false"),
+        ("branch.autoSetupMerge", "false"),
+    ] {
         entries.push((format!("GIT_CONFIG_KEY_{count}"), key.to_owned()));
         entries.push((format!("GIT_CONFIG_VALUE_{count}"), value.to_owned()));
         count += 1;
@@ -677,11 +703,13 @@ mod tests {
         let expected = [
             same("main/.git/hooks", true),
             same("main/.git/config", true),
+            same("main/.git/config.worktree", true),
             ("t/.git".into(), "/workspaces/t/.git".into(), true),
             same("main/.git/worktrees", true),
             same("main/.git/worktrees/t", false),
             same("main/.git/worktrees/t/commondir", true),
             same("main/.git/worktrees/t/gitdir", true),
+            same("main/.git/worktrees/t/config.worktree", true),
             same("t/.git", true), // Where `gitdir` says that it is.
             same("main/.git/HEAD", true),
             same("main/.git/index", true),
@@ -734,7 +762,7 @@ mod tests {
         let repository = Repository::new();
         std::fs::remove_dir_all(repository.path("main/.git/worktrees")).unwrap();
         let mounts = [mount(&repository.path("main"), "/workspaces/main")];
-        let expected = ["hooks", "config", "worktrees"].map(|name| {
+        let expected = ["hooks", "config", "config.worktree", "worktrees"].map(|name| {
             let target = format!("/workspaces/main/.git/{name}");
             (format!("main/.git/{name}"), target, true)
         });
@@ -802,10 +830,11 @@ mod tests {
         let expected = [
             "main/.git/modules/m/hooks",
             "main/.git/modules/m/config",
+            "main/.git/modules/m/config.worktree",
             "main/m/.git",
         ];
         let paths: Vec<_> = found.iter().map(|(path, _, _)| path.as_str()).collect();
-        assert_eq!(paths[..3], expected);
+        assert_eq!(paths[..4], expected);
     }
 
     #[test]
@@ -820,8 +849,7 @@ mod tests {
     #[test]
     fn protects_worktree_config() {
         let repository = Repository::new();
-        let config = "[extensions]\n\tworktreeConfig = true\n";
-        repository.write("main/.git/config", config);
+        // Also while the extension is off, as the host can turn it on later.
         repository.write("main/.git/worktrees/t/config.worktree", "[a]\n");
         let found = repository.of_worktree();
         for (path, content) in [
@@ -876,7 +904,7 @@ mod tests {
     }
 
     #[test]
-    fn git_env_disables_auto_gc() {
+    fn git_env_disables_auto_gc_and_tracking() {
         let env = |json: Value| git_env(json.as_object().unwrap());
         let entries = |entries: &[(&str, &str)]| -> Vec<(String, String)> {
             let owned = entries.iter().map(|(k, v)| (k.to_string(), v.to_string()));
@@ -887,14 +915,16 @@ mod tests {
             ("GIT_CONFIG_VALUE_0", "0"),
             ("GIT_CONFIG_KEY_1", "maintenance.auto"),
             ("GIT_CONFIG_VALUE_1", "false"),
-            ("GIT_CONFIG_COUNT", "2"),
+            ("GIT_CONFIG_KEY_2", "branch.autoSetupMerge"),
+            ("GIT_CONFIG_VALUE_2", "false"),
+            ("GIT_CONFIG_COUNT", "3"),
         ]);
         assert_eq!(env(json!({})), expected);
         for count in [json!("1"), json!(1)] {
             let after = env(json!({"GIT_CONFIG_COUNT": count}));
             assert_eq!(after[0].0, "GIT_CONFIG_KEY_1");
             assert_eq!(after[2].0, "GIT_CONFIG_KEY_2");
-            assert_eq!(after[4], ("GIT_CONFIG_COUNT".into(), "3".into()));
+            assert_eq!(after[6], ("GIT_CONFIG_COUNT".into(), "4".into()));
         }
     }
 }
