@@ -84,11 +84,24 @@ dcforge task gc                 # Removes those of deleted folders, and those st
 - **Ports** of the configuration are published on random ports of `127.0.0.1`. `task ports` shows them.
 - **Volumes** belong to one task. Caches that all tasks should share are listed in `customizations.dcforge.sharedVolumes`.
 - **Fixed names** (`container_name`, `name:` of volumes and networks, `--name` in `runArgs`) are replaced by one for each task. Services still find each other by the old `container_name`.
-- Hooks, the configuration and the pointer files in the repository's `.git` are read-only in the container. If Git on the host replaces one of these files, that ends until the next `task pause` and `task resume`, and `task exec` warns about it. Run `git submodule init`, `update` and `sync`, `git gc`, and `git worktree add`, `prune` and `move` on the host.
+- Hooks and the configuration in the repository's `.git` are read-only in the container. Run `git submodule init`, `update` and `sync`, `git gc`, and `git worktree add`, `prune` and `move` on the host.
+
+Claude Code and Codex can use these environments by themselves, also when Orca starts them. The agent stays on your computer, and its shell commands run in the container of its worktree:
+
+```sh
+dcforge integrate claude        # Once for each repository. Or codex, or orca
+dcforge doctor                  # Checks whether everything works
+dcforge task run -- claude      # Or only for one session, without changing settings
+```
+
+- `integrate` shows each setting that it changes, and `--remove` takes them back. `--shared` adds files for your team to the repository.
+- `gh`, `git push` and other commands that need your logins run on your computer.
+- Codex asks you once to trust the hooks. Before that, its commands run on your computer.
+- Environments only start by themselves with a configuration that you approved, by running `dcforge task up` or `integrate` in a terminal.
 
 This separates ports, databases, services and tools. **It is not a security boundary** against a malicious agent: review what it changed before you run it on the host.
 
-Docker Compose configurations need Docker Compose 2.24.4 or later, which can also use Podman's socket. podman-compose is not supported. The other commands work with older versions as before. The [guide](docs/guide.md#task-environments) has all details.
+Docker Compose configurations need Docker Compose 2.24.4 or later, which can also use Podman's socket. podman-compose is not supported. The other commands work with older versions as before. The guide has all details about [task environments](docs/guide.md#task-environments) and [coding agents](docs/guide.md#coding-agents).
 
 ## Compatibility
 

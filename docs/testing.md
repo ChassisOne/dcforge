@@ -18,7 +18,7 @@ cargo build --release
 | `tests/compat/features.py` | 170 cases about Features without containers: generated files, `docker` commands, lockfiles |
 | `tests/compat/authoring.py` | The commands for authors of Features and Templates, with a local registry |
 | `tests/corpus/run.py` | 25 real projects and Templates with both CLIs |
-| `tests/extra/run.py` | What the official CLI can't do: task environments (`task_tests.py`), ports, worktrees, `stop` and `down`, that projects of other folders are left alone (`safety_tests.py`), Podman fixes, error messages |
+| `tests/extra/run.py` | What the official CLI can't do: task environments (`task_tests.py`), the commands of coding agents (`bridge_tests.py`) and their settings (`integrate_tests.py`), ports, worktrees, `stop` and `down`, that projects of other folders are left alone (`safety_tests.py`), Podman fixes, error messages |
 | `tests/upstream-suite/run.sh` | The official CLI's own tests, against dcforge |
 | `tests/install.sh` | `install.sh`, with archives in a folder |
 | `tests/bench.sh` | [Benchmarks](benchmarks.md) |
@@ -31,7 +31,9 @@ Everything they create has the label `dcforge.test=1`, belongs to a Compose proj
 tests/extra/run.py --ours target/release/dcforge [name...]
 ```
 
-Names or their beginnings select tests, for example `task_` or `safety_`. CI runs those of tasks, safety, `stop`, worktrees and ports with Docker, and those of tasks and safety with rootless Podman. Tests that don't apply are skipped: some need Docker on Linux, macOS or Podman, and those that build images with Docker Compose need the Buildx plugin. Tests of `task gc` only see their own containers, not your task environments.
+Names or their beginnings select tests, for example `task_` or `safety_`. CI runs those of tasks, agents, safety, `stop`, worktrees and ports with Docker, and those of tasks, the daemon and safety with rootless Podman. Tests that don't apply are skipped: some need Docker on Linux, macOS or Podman, and those that build images with Docker Compose need the Buildx plugin. Tests of `task gc` only see their own containers, not your task environments.
+
+Those for coding agents (`channel_`, `bridge_`, `codex_`, `integrate_`, `doctor_` and `task_run_`) don't need Claude Code. They start the same commands as it does. They never use your settings, but folders of their own for `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `DCFORGE_CONFIG_DIR` and `DCFORGE_RUN_DIR`. `codex_real_rules` and `codex_sandbox_channel` use the real `codex` if it is installed, without a login.
 
 ## Comparing with the official CLI
 

@@ -1,6 +1,6 @@
 # Architecture
 
-dcforge is one program without a daemon. It reads the configuration, generates Dockerfiles and Compose files, runs `docker` or `podman`, and talks to OCI registries itself. There is no library API.
+dcforge is one program. It reads the configuration, generates Dockerfiles and Compose files, runs `docker` or `podman`, and talks to OCI registries itself. There is no library API. Only the commands of coding agents use a [daemon](#commands-of-agents), and all other commands work without it.
 
 The most important rule: **what users can observe is the same as with the official CLI.** That is stdout, exit codes, files, labels, images, and the arguments that containers get. Large parts are therefore ported from its TypeScript code, function by function, and the head of a file says from where. In the code, "upstream" is the official CLI. If something looks strange, it is often what upstream does. Intended differences are in [Compatibility](compatibility.md#differences).
 
@@ -14,11 +14,27 @@ The most important rule: **what users can observe is the same as with the offici
 6. `container.rs` finds out the user, the shell and the environment. `shell.rs` keeps a shell open in the container, which is much faster than a `docker exec` for each command. `lifecycle.rs` runs the lifecycle commands and installs dotfiles.
 7. `cli.rs` prints the result.
 
+## Commands of agents
+
+A coding agent starts `dcforge bridge` for each command, often in a sandbox without a network and with few writable folders. A `docker exec` would not work there, and takes long. So there is a daemon outside of the sandbox:
+
+1. `integrate/` changes the settings of the tool. Claude Code then starts `bridge/claude.rs` for each command, and Codex `bridge/codex.rs`, first as a hook and then instead of the command.
+2. `bridge/place.rs` decides which parts of a command belong on the host and which in the container. It is not a complete parser for shells: what it does not understand runs in the container if it has no command of the host, and is refused otherwise.
+3. `bridge/client.rs` creates three named pipes in `/tmp/dcforge-<uid>`, and writes a request to the pipe of the daemon. `bridge/protocol.rs` has the format. If there is no daemon, it starts one, which a sandbox can prevent.
+4. `bridge/daemon.rs` checks that the repository is integrated, finds the container by the labels of the task, starts it if it is paused, and gives the command to a shell from `bridge/pool.rs` that already waits in the container. It connects input, output, signals and the exit code.
+
+The daemon never runs anything of a request on the host, does not read configurations in workspaces, and creates no environments. It ends after 12 hours without a request, if it is replaced by another version, or if its folder is gone. Commands that run then finish first.
+
+**What decides something is in `~/.config/dcforge`,** where sandboxes can't write: which repositories are integrated, which configurations are approved, and the sessions of `task run`. In `/tmp/dcforge-<uid>` are only pipes, logs and what sessions are open. A sandbox can change these, but must not get more rights with that.
+
+`task/git_view.rs` and `task/protect.rs` keep the container from changing what Git runs on the host.
+
 ## Modules
 
 | | |
 |---|---|
-| Commands | `up.rs`, `build.rs`, `compose.rs`, `exec.rs`, `user_commands.rs`, `read_configuration.rs`, `stop.rs`, `port_forward.rs`, `templates.rs`, `feature_commands.rs`, `feature_test.rs`, `collection.rs` (package, publish, generate-docs), `completion.rs`, and those of `task` in `task/` |
+| Commands | `up.rs`, `build.rs`, `compose.rs`, `exec.rs`, `user_commands.rs`, `read_configuration.rs`, `stop.rs`, `port_forward.rs`, `templates.rs`, `feature_commands.rs`, `feature_test.rs`, `collection.rs` (package, publish, generate-docs), `completion.rs`, `doctor.rs`, and those of `task` in `task/` |
+| Agents | `bridge/` (the daemon, its clients, and what the tools start), `integrate/` (their settings, and which repositories use environments) |
 | Configuration | `config.rs`, `subst.rs`, `metadata.rs`, `worktree.rs` |
 | Features | `features.rs`, `feature_order.rs`, `feature_layers.rs`, `lockfile.rs`, `control_manifest.rs` |
 | Registries | `oci.rs`, `oci_auth.rs` (credentials and tokens), `http.rs` (redirects, proxies, certificates), `archive.rs` |

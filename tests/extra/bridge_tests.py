@@ -850,3 +850,28 @@ def test_codex_real_rules(t):
     t.write({".codex/rules/more.rules": "prompt("})
     result, reason = codex(t, "uname")
     assert result is None and "can't be checked" in reason, reason
+
+
+def test_codex_sandbox_channel(t):
+    """In the real sandbox of Codex, which needs no login."""
+    if not shutil.which("codex"):
+        raise Skip("needs codex")
+    ready(t)
+    home, run = f"{t.folder}/codex", t.env["DCFORGE_RUN_DIR"]
+    config = f'[sandbox_workspace_write]\nwritable_roots = [{json.dumps(run)}]\n'
+
+    def sandbox(*command, **kwargs):
+        return t.sh("codex", "sandbox", "-c", 'sandbox_mode="workspace-write"', "--", *command, cwd=t.ws, **kwargs)  # It is read-only without the option.
+
+    t.write({f"{home}/config.toml": config})
+    result = sandbox("touch", "inside")
+    if result.code:
+        raise Skip(f"the sandbox of codex does not work here: {result.err.strip()[-300:]}")
+    assert sandbox("touch", f"{t.folder}/outside").code != 0 and not os.path.exists(f"{t.folder}/outside")
+    command = codex(t, "uname; cat; exit 3")[1]
+    result = sandbox("/bin/sh", "-c", command, stdin="input")
+    assert result.code == 3 and result.out == "Linux\ninput", vars(result)
+    t.write({f"{home}/config.toml": '[sandbox_workspace_write]\nexclude_slash_tmp = true\n'})
+    result = sandbox("/bin/sh", "-c", codex(t, "uname")[1])
+    did_not_run(result)
+    assert "sandbox" in result.err and not result.out, vars(result)

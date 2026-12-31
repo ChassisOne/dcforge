@@ -7,6 +7,7 @@
 - [Ports](#ports)
 - [Git worktrees](#git-worktrees)
 - [Task environments](#task-environments)
+- [Coding agents](#coding-agents)
 - [Podman](#podman)
 - [macOS](#macos)
 - [Secrets](#secrets)
@@ -57,6 +58,8 @@ The exit code is 0 if a command worked. That of `exec` and `shell` is the one of
 | `set-up` | Runs a configuration's lifecycle commands in a container that was not created from it |
 | `outdated`, `upgrade` | Show newer versions of the Features, and update the lockfile |
 | `task ..` | A separate environment for each workspace folder, see [Task environments](#task-environments) |
+| `integrate ..` | Lets Claude Code, Codex and Orca use these environments, see [Coding agents](#coding-agents) |
+| `doctor` | Looks for what keeps them from working. It changes nothing |
 | `features ..`, `templates ..` | See [Writing Features and Templates](#writing-features-and-templates) |
 
 Options must come before the command to run: in `dcforge exec --workspace-folder app ls -l`, the option `-l` belongs to `ls`.
@@ -167,20 +170,23 @@ A task is a workspace folder, usually a Git worktree, with one configuration. `d
 | `task up` | Creates the environment, or starts it again. Two at the same time create only one |
 | `task exec -- <cmd> [args..]` | Runs a command in the dev container and returns its exit code. Resumes the environment if it is paused |
 | `task shell [-- cmd [args..]]` | The same, with the user's shell if there is no command |
+| `task run -- <agent> [args..]` | Starts `claude` or `codex` on this computer, with its commands in the environment, see [Coding agents](#coding-agents) |
 | `task pause`, `task resume` | Stops all containers of the task, and starts them again |
 | `task ports` | Shows where the ports are on this computer |
 | `task list [--json]` | Lists the environments of all tasks |
 | `task rm` | Removes the environment, but not the folder |
 | `task gc [--dry-run] [--stopped-days <n>]` | Removes environments that are not needed anymore |
 
-They use the current folder, or `--workspace-folder` and `--config`. `--task <id>` selects a task by its ID from `task list`, also if its folder is gone. `task up` does not have all options of `up`. To build an environment anew, use `task rm` and then `task up`. It reads `devcontainer-lock.json`, but does not write it.
+The container also has the workspace at the path that it has on the host, so that paths in the output of commands are the same on both sides. `task exec` and agents use it there. That is not possible for a workspace that is itself a system folder such as `/usr` or `/home`.
+
+The commands use the current folder, or `--workspace-folder` and `--config`. `--task <id>` selects a task by its ID from `task list`, also if its folder is gone. `task up` does not have all options of `up`. To build an environment anew, use `task rm` and then `task up`. It reads `devcontainer-lock.json`, but does not write it.
 
 ### Output
 
 `task up` and `task resume` print one line of JSON:
 
 ```json
-{"outcome":"success","taskId":"3f9c0a1b2c3d","name":"app/app-fix-login","containerId":"...","composeProjectName":"app-app-fix-login-3f9c0a1b","workspaceFolder":"/src/app-fix-login","remoteWorkspaceFolder":"/workspaces/app-fix-login","ports":[{"service":"db","containerPort":5432,"protocol":"tcp","hostIp":"127.0.0.1","hostPort":49153}]}
+{"outcome":"success","taskId":"3f9c0a1b2c3d","name":"app/app-fix-login","containerId":"...","composeProjectName":"app-app-fix-login-3f9c0a1b","workspaceFolder":"/src/app-fix-login","remoteWorkspaceFolder":"/src/app-fix-login","ports":[{"service":"db","containerPort":5432,"protocol":"tcp","hostIp":"127.0.0.1","hostPort":49153}]}
 ```
 
 - `name` is the name of the repository and that of the folder. `composeProjectName` and `service` only exist with Docker Compose.
@@ -192,7 +198,7 @@ They use the current folder, or `--workspace-folder` and `--config`. `--task <id
 
 ### Labels
 
-There is no other state than the labels of containers, volumes, networks and images: `dev.dcforge.task` is the ID, and `dev.dcforge.task.repo`, `.workspace`, `.config` and `.schema` say what it belongs to. Images only have the ID. Dev containers also have the usual `devcontainer.*` labels.
+Which environments there are is only stored in the labels of containers, volumes, networks and images. `dev.dcforge.task` is the ID, and `dev.dcforge.task.repo`, `.workspace`, `.config` and `.schema` say what it belongs to. Images only have the ID. Dev containers also have the usual `devcontainer.*` labels.
 
 ### Ports and names
 
@@ -232,25 +238,30 @@ They keep their name, are created if they don't exist, have no label, and are ne
 
 ### Git
 
-The repository's `.git` folder is mounted as with `up`. So that nothing in the container changes what Git runs on the host, these parts of it are read-only:
+The container can use the repository of the worktree. So that nothing in it changes what Git runs on the host, these parts are read-only:
 
-- `hooks`, `config` and, with `extensions.worktreeConfig`, `config.worktree`;
+- `hooks`, `config` and `config.worktree`;
 - the file `.git` of the worktree, and `commondir` and `gitdir` in its folder in `.git/worktrees`;
 - all of `.git/worktrees` except for the folder of this worktree, also for worktrees that are added later;
 - `hooks`, `config` and the file `.git` of submodules;
 - `HEAD` and `index` of the main worktree, if the task is in another one.
 
-An empty `hooks`, `worktrees` or `config.worktree` is created in `.git` if it is missing. Commits, branches and other daily work are possible as usual, with these limits:
+An empty `hooks`, `worktrees` or `logs` is created in `.git` if it is missing. In a linked worktree, the container has a folder with links instead of the repository's `.git`. It is in `.git/worktrees/<name>/dcforge`, and Git removes it with the worktree. Commits, branches and other daily work are possible as usual, with these limits:
 
-- `git submodule init`, `update` and `sync` fail in the container, because they write the configuration of submodules. Run them on the host before `task up`.
-- `git gc` and `git worktree add` and `move` also fail, and `prune` can't remove anything, because `.git/worktrees` is read-only. Run them on the host. Automatic garbage collection is off in the container, with the `GIT_CONFIG_*` environment variables.
-- Submodules of a linked worktree refer to the repository with relative paths. Git only works in them if the container has the workspace at the same path as the host, with `workspaceMount` and `workspaceFolder`.
-- **The protection of a file ends when Git on the host replaces it**, because the mount goes away with the old file. Git does that with `config` for example in `git config`, `git remote` and `git push -u`, and with `HEAD` and `index` of the main worktree all the time. From then on the container can change the file, until the environment starts again. `task up`, `task exec` and `task shell` warn about it, except for `HEAD` and `index`. `task pause` and then `task resume` protect the files again, but end what runs in the containers. The same is true for `.git/worktrees`, which Git removes with the last linked worktree. `hooks` stays protected.
+- `git branch -m`, `-u` and `--track`, `git config` and `git remote` fail in the container, because the configuration is read-only. So do `git submodule init`, `update` and `sync`, `git gc`, and `git worktree add`, `move` and `prune`. Run them on the host. Automatic garbage collection is off in the container, with the `GIT_CONFIG_*` environment variables.
+- Commits in the container are not signed, as your key is on the host. To sign them later, use for example `git rebase --force-rebase <base>` there.
+- With Docker Compose, only the dev container has these mounts, not other services that mount the repository.
+- Branches of other tasks, `packed-refs` and objects are shared and writable. The container can also leave files like `config.lock` behind, which Git on the host then complains about.
+
+**Use linked worktrees for tasks.** There the protection of `config` and `hooks` does not depend on what Git on the host does. Some single files are different: `config`, `HEAD` and `index` of a main checkout or submodule, and the file `.git` of a worktree. Git replaces such a file instead of changing it, and the read-only mount goes away with the old one. dcforge notices that and mounts it again while the container runs. That takes about 0.4 seconds on Linux and 1.7 seconds on macOS, after a check at each command, and once a second while a session of an agent is open. Until then the container can write to the file.
+
+For that, dcforge starts a container for a moment, from an image of Debian with a fixed digest. `task up` pulls it once. The container has no network and none of your files, but the rights to change the mounts of the dev container (`SYS_ADMIN`, `SYS_PTRACE` and `SYS_CHROOT`, without AppArmor). If the image can't be pulled, for example offline, everything else works, and `task up`, `task exec` and commands of agents warn when a file is not protected anymore. `task pause` and then `task resume` protect it again.
+
 - On Linux, files that root creates in the container belong to root on the host too. Git on the host then can't change them. `task up` warns about that: set `remoteUser` to another user.
 - With Docker Compose, only the dev container has these mounts, not other services that mount the repository.
 - Branches of other tasks, `packed-refs` and objects are shared and writable. The container can also leave files like `config.lock` behind, which Git on the host then complains about.
 
-This protects from mistakes, not from an attack. The container can write new files in `.git`, for example `.git/commondir`, and new repositories in the worktree, and Git on the host reads their configuration, which can name programs to run. The same is true for everything in the worktree that you run on the host, such as package scripts and hooks that are part of the project. Review the work of an agent that you don't trust before you use Git or anything else in its folder.
+This protects from mistakes, not from an attack. The container can write new files in the `.git` of a main checkout, for example `.git/commondir`, which dcforge warns about, and new repositories in the worktree, and Git on the host reads their configuration, which can name programs to run. The same is true for everything in the worktree that you run on the host, such as package scripts and hooks that are part of the project. Review the work of an agent that you don't trust before you use Git or anything else in its folder.
 
 ### What is removed
 
@@ -261,6 +272,75 @@ This protects from mistakes, not from an attack. The container can write new fil
 ### Requirements
 
 Docker Compose configurations need Docker Compose 2.24.4 or later, because only these versions can replace parts of the project's files. It can also use Podman's socket. With older versions and with podman-compose, the commands fail with a message about that before they create anything. Building images with Docker Compose 5 also needs the Buildx plugin.
+
+## Coding agents
+
+Claude Code and Codex run on your computer and edit files there. dcforge lets them run their shell commands in the environment of the worktree they work in. Your settings, logins, permission rules and sandboxes stay as they are.
+
+```sh
+cd app
+dcforge integrate claude        # Once for each repository. Or codex
+dcforge doctor                  # Whether everything works
+```
+
+`integrate` prints each setting that it changes, and what you have to do next. `--dry-run` only shows it. Then start a new session in a worktree. It creates or starts the environment, tells the agent about it, and `npm test` runs in the container.
+
+To try it for one session without changing settings, use `dcforge task run -- claude`. All arguments after `claude` or `codex` are theirs. For Codex you need `dcforge integrate codex` in some repository first, because Codex only runs hooks that you trust.
+
+**This separates ports, databases, services and tools. It is not a security boundary.** The agent itself runs on your computer, can edit all files that you let it edit, and the commands below run there too. It protects from mistakes and from agents getting in each other's way, not from an attack.
+
+### What it changes
+
+| | Your settings | With `--shared`, also in the repository |
+|---|---|---|
+| `integrate claude` | `~/.claude/settings.json`: `CLAUDE_CODE_SHELL_PREFIX` in `env`, a hook for `SessionStart` and one for `SessionEnd`. If the sandbox of Claude Code is on, also dcforge's folder in `sandbox.filesystem.allowWrite` | A `SessionStart` hook in `.claude/settings.json` |
+| `integrate codex` | `~/.codex/hooks.json`: hooks for `SessionStart` and `PreToolUse` | The same in `.codex/hooks.json`, and `.codex/environments/environment.toml` for the Codex app |
+| `integrate orca` | Nothing. Orca starts Claude Code and Codex, which use their own settings | `orca.yaml` with scripts that create the environment of a new workspace, and remove it with the workspace |
+
+- The first two also set `dcforge.tasks` in the configuration of the repository, and write a record in `~/.config/dcforge`. A repository needs both, on each computer. The other repositories are not affected, although the settings are for all of them. After you move a repository, run `integrate` again.
+- `--shared` is for teams: commit the files. They do nothing but give a hint to people without dcforge, or who have not run `integrate` themselves.
+- `--remove` takes back exactly what was added, also together with `--shared`. The settings of the user stay as long as another repository needs them. A script and backups of the changed settings stay in `~/.config/dcforge`, as open sessions still need the script.
+- If `CLAUDE_CODE_SHELL_PREFIX` has another value already, nothing is changed, as there can only be one.
+- `CLAUDE_CONFIG_DIR`, `CODEX_HOME` and `DCFORGE_CONFIG_DIR` select other folders.
+
+**Codex:** start `codex` once after `integrate codex`, and trust the two hooks of dcforge with `/hooks`. Until then Codex ignores them, and **its commands run on your computer**. `dcforge doctor` shows that as an error. The hook replaces the command that Codex wants to run. As Codex would check its rules only for the replacement, dcforge checks yours before: what they forbid is refused, and so is what needs your approval, because a hook can't ask for it.
+
+**Sandboxes:** commands reach the environment through files in `/tmp/dcforge-<uid>`. The sandbox of Codex can write there by default. `integrate claude` allows that folder if the sandbox is on, and says so. If you turn it on later, run it again. In a read-only sandbox, commands are refused.
+
+### Which commands run on your computer
+
+These need your logins or change the repository's configuration, so they run on the host: `gh`, `git push`, `git fetch`, `git pull`, `git ls-remote`, `git remote`, `git config`, `git worktree`, `git submodule`, `git gc` and `git maintenance`. All others run in the container. The list can be changed:
+
+```jsonc
+{
+  "customizations": { "dcforge": { "hostCommands": ["...", "npm publish"] } }
+}
+```
+
+An entry is the beginning of a command, and `...` stands for the list above. A change has an effect when the container is created again.
+
+- `npm test && git push` is split: the first part runs in the container and the second on the host.
+- What can't be separated is refused, with a message that the agent understands: a pipe between a command of each side, loops and functions with both, or `bash -c "git push"`.
+- `git log | head` and `gh pr list | jq .` run on one side, as such filters work the same on both.
+- Of `dcforge`, agents can run `task up`, `task ports`, `task list` and `doctor`. `task rm`, `task gc` and `task pause` could remove or stop the work of other agents, `integrate` changes your settings, and `task run` starts another agent, so these are only for you.
+- A command never runs on the host instead because the environment is missing or broken. It fails, and says why.
+- `$HOME`, `/tmp`, programs and the user are those of the container. A file that a command writes to `/tmp` is not visible for the tools of the agent, which read files on the host. `/tmp` of commands on the host is another one too. Variables in Claude Code's `CLAUDE_ENV_FILE` are only set for commands on the host.
+- A server that an agent starts in the background keeps running in the container. `dcforge task ports` shows the ports of the configuration, others are only reachable in the container.
+
+### Only configurations that you approved
+
+An agent can edit `devcontainer.json`, and `initializeCommand` runs on your computer. So environments that start by themselves only use a configuration that you approved. You do that when you run `dcforge task up`, `task run` or `integrate` in a terminal. It counts for all worktrees of the repository with the same content.
+
+- **What counts:** the configuration, Dockerfiles and Compose files, their values from `.env`, local Features, and the scripts that `initializeCommand` starts, with those that these start. For `npm`, `make` and similar programs, also `package.json`, the lock file or the `Makefile`.
+- **If something changed,** an existing environment starts as it is, without `initializeCommand`. No new one is created. The session tells you which files changed. Review them, and run `dcforge task up` in a terminal.
+- **What it can't see:** scripts that start other files by a path that they compute, and programs that are installed elsewhere.
+- An agent can't approve, and neither can scripts without a terminal, or `!` in Claude Code. `dcforge task up --if-approved` is for your own scripts that should behave like that.
+
+### The daemon
+
+The first command starts `dcforge daemon`, which keeps shells ready in the containers, so that a command takes little longer than on the host. It only runs commands in environments, never on the host, and ends after 12 hours without a command. A new version of dcforge replaces it.
+
+It only accepts commands for folders of integrated repositories. **The folder in a request is what the client says it is.** So a program that can write to `/tmp/dcforge-<uid>` can run commands in all task environments of yours, also of other repositories. That includes the sandboxes of agents. Other users of the computer can't. Such a program would have to do that on purpose, which is not what this protects from.
 
 ## Podman
 
@@ -359,5 +439,7 @@ After common errors, the log has a hint. `--log-level debug` shows all commands 
 | `Dev container config (...) not found` | There is no `devcontainer.json`. Use another `--workspace-folder` or `--config`, or create one with `templates apply` |
 | `Dev container not found` | `up` was not used in this folder, or with another `--config` or `--id-label` |
 | `Warning: ...: syntax error` | The file is not valid. The rest of it is used, so settings can be missing |
+| `You have not approved the dev container configuration` | See [Only configurations that you approved](#only-configurations-that-you-approved) |
+| Commands of an agent don't run in the container, or not at all | `dcforge doctor` says what is wrong |
 | Changes in `devcontainer.json` have no effect | Existing containers stay as they are. Use `up --remove-existing-container` |
 | Something else | Try the official CLI. If it works there, please report it |

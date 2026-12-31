@@ -7,6 +7,10 @@ All notable changes are listed here. The format is that of [Keep a Changelog](ht
 ### Added
 
 - `dcforge task`: a separate environment for each workspace folder, for example for the worktrees of coding agents. It has its own ports, volumes, networks, container names and images. The commands are `task up`, `exec`, `shell`, `pause`, `resume`, `rm`, `list`, `gc` and `ports`. See [Task environments](docs/guide.md#task-environments).
+- `dcforge integrate claude`, `codex` and `orca`: the shell commands of these coding agents run in the environment of their worktree. `--shared` adds files for a team, `--dry-run` shows the changes, and `--remove` takes them back. `dcforge task run -- claude` does it for one session. See [Coding agents](docs/guide.md#coding-agents).
+- `dcforge doctor` looks for what keeps this from working.
+- `task up --if-approved` only uses a configuration that you have used in a terminal before. Agents always get this.
+- The container of a task also has the workspace at the path of the host.
 - A hint for folders that are not shared with Docker's virtual machine on macOS.
 
 ### Security
