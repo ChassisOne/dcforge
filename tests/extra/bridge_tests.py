@@ -14,7 +14,7 @@ import termios
 import time
 
 from run import Skip
-from task_tests import labels, on_host, start, task_exec
+from task_tests import in_terminal, labels, on_host, start, task_exec
 from worktree_tests import repository
 
 TASK = "dev.dcforge.task"
@@ -391,3 +391,310 @@ def test_channel_overhead(t):
     own, host = median(t.options.ours, "bridge", "exec", "--", "true"), median("bash", "-c", "true")
     print(f"channel {own * 1000:.1f} ms, host {host * 1000:.1f} ms")
     assert own - host <= 0.15, (own, host)
+
+
+CLAUDE_FILE = "claude-1a2b-cwd"
+
+
+def claude_line(t, command, shell="bash"):
+    """What Claude Code gives to its prefix for a command of the model."""
+    snapshot = f"{t.folder}/shell-snapshots/snapshot-{shell}-1767-ab12.sh"
+    t.write({snapshot: "alias dcf_alias='echo from the snapshot'\n"})
+    word = "'" + command.replace("'", "'\"'\"'") + "'"
+    return f"source {snapshot} 2>/dev/null || true && eval {word} < /dev/null && pwd -P >| {t.folder}/{CLAUDE_FILE}"
+
+
+def claude_env(t, **env):
+    """With `dcforge` in the path, and the shell of the user."""
+    programs = f"{t.folder}/bin"
+    os.makedirs(programs, exist_ok=True)
+    if not os.path.exists(f"{programs}/dcforge"):
+        os.symlink(os.path.realpath(t.options.ours), f"{programs}/dcforge")
+    return {"PATH": f"{programs}:{os.environ['PATH']}", "SHELL": "/bin/bash", "CLAUDECODE": "1", "CLAUDE_CODE_SHELL": "", **env}
+
+
+def claude(t, command, cwd=None, program=None, shell="bash", **env):
+    """Runs a command like the Bash tool. The result also has the new folder."""
+    file = f"{t.folder}/{CLAUDE_FILE}"
+    if os.path.exists(file):
+        os.remove(file)
+    program = program or [t.options.ours, "bridge", "claude"]
+    result = t.sh(*program, claude_line(t, command, shell), cwd=cwd or t.ws, env=claude_env(t, **env))
+    result.cwd = None
+    if os.path.exists(file):
+        with open(file) as f:
+            result.cwd = f.read().strip()
+    return result
+
+
+def claude_hook(t, event, cwd=None, session="s-1", **env):
+    data = {"session_id": session, "cwd": cwd or t.ws, "hook_event_name": event, "source": "startup"}
+    name = {"SessionStart": "session-start", "SessionEnd": "session-end"}[event]
+    return t.sh(t.options.ours, "hook", "claude", name, cwd=cwd or t.ws, stdin=json.dumps(data), env=claude_env(t, **env))
+
+
+def test_bridge_runs_in_container(t):
+    ready(t)
+    real = os.path.realpath(t.ws)
+    t.write({"sub/x": ""})
+    result = claude(t, "test -e /.dockerenv -o -e /run/.containerenv && echo 'in it' && cd sub")
+    assert (result.code, result.out, result.err, result.cwd) == (0, "in it\n", "", f"{real}/sub"), vars(result)
+    result = claude(t, "pwd; echo e >&2; cd ..; sh -c 'exit 7'", cwd=f"{t.ws}/sub")
+    # Claude Code gets no folder if a command fails.
+    assert (result.code, result.out, result.err, result.cwd) == (7, f"{real}/sub\n", "e\n", None), vars(result)
+    line = claude_line(t, "make x").replace("eval ", "")
+    did_not_run(t.sh(t.options.ours, "bridge", "claude", line, cwd=t.ws, env=claude_env(t)))
+    # Hooks, the status line and MCP servers.
+    result = t.sh(t.options.ours, "bridge", "claude", "uname; cat", cwd=t.ws, stdin="x", env=claude_env(t)).ok()
+    assert result.out == f"{os.uname().sysname}\nx", result.out
+
+
+def test_bridge_cd_outside(t):
+    ready(t)
+    real = os.path.realpath(t.ws)
+    result = claude(t, "cd /tmp && pwd")
+    assert (result.code, result.out, result.cwd) == (0, "/tmp\n", real), vars(result)
+    assert result.err == f"dcforge: The folder stays {real}. /tmp is only in the container.\n", result.err
+    assert claude(t, "mkdir /tmp/only && pwd", cwd=result.cwd).ok().out == f"{real}\n"
+    assert not os.path.exists("/tmp/only")
+    # Also by a command of the host.
+    result = claude(t, "cd /tmp && git config --file /dev/null --list").ok()
+    assert result.cwd == real and "The folder stays" in result.err, vars(result)
+
+
+def test_bridge_parts(t):
+    ready(t)
+    result = claude(t, "touch a && git config x.y marker && test -f a && awk '/marker/' \"$(git rev-parse --git-common-dir)/config\"")
+    assert result.code == 0 and "marker" in result.out, vars(result)
+    assert on_host(t.ws, t, "config", "x.y").strip() == "marker" and os.path.exists(f"{t.ws}/a")
+    result = claude(t, "false; git config x.y other && sh -c 'exit 4'; git config --get x.y")
+    assert (result.code, result.out) == (0, "other\n"), vars(result)
+    result = claude(t, "mkdir -p sub && cd sub && git config x.y third && ls -d ../sub").ok()
+    assert result.cwd == f"{os.path.realpath(t.ws)}/sub" and result.out == "../sub\n", vars(result)
+    did_not_run(claude(t, "for i in 1; do git config x.y $i; done; make"))
+    assert on_host(t.ws, t, "config", "x.y").strip() == "third"
+
+
+def test_bridge_parts_stop(t):
+    ready(t)
+    assert claude(t, "sh -c 'exit 3' && git config x.z z").code == 3
+    assert on_host(t.ws, t, "config", "--default", "none", "x.z").strip() == "none"
+    result = claude(t, "sh -c 'exit 3' && git config x.z z; make --version >/dev/null 2>&1 || git config x.z y").ok()
+    assert on_host(t.ws, t, "config", "x.z").strip() == "y", vars(result)
+
+
+def test_bridge_host_commands(t):
+    """The list is that of the container."""
+    ready(t, customizations={"dcforge": {"hostCommands": ["uname -a"]}})
+    t.write({".devcontainer/devcontainer.json": {"customizations": {"dcforge": {"hostCommands": ["uname"]}}}})
+    host = os.uname().sysname
+    assert claude(t, "uname -a").ok().out.startswith(host)
+    assert claude(t, "uname -s").ok().out == "Linux\n"
+    assert claude(t, "echo $DCFORGE_AGENT; uname -a").ok().out.startswith("1\n"), "agents are marked"
+
+
+def test_bridge_without_environment(t):
+    repository(t)
+    t.image()
+    enable(t)
+    did_not_run(claude(t, "touch no"))
+    assert not os.path.exists(f"{t.ws}/no")
+    claude(t, "git config x.y z").ok()
+    assert claude(t, "dcforge task list").ok().out.startswith("TASK")
+    # No daemon is necessary for this.
+    assert claude(t, "dcforge task list", DCFORGE_RUN_DIR="/dev/null/x").code == 0
+
+
+def test_bridge_sandbox(t):
+    if not os.getuid():
+        raise Skip("root can write everywhere")
+    ready(t)
+    claude(t, "true").ok()
+    run = t.env["DCFORGE_RUN_DIR"]
+    os.chmod(run, 0o500)
+    try:
+        for command in ["touch no", "touch no && git config x.y z"]:
+            result = claude(t, command)
+            did_not_run(result)
+            assert "Claude Code's sandbox" in result.err and "dcforge integrate claude" in result.err, result.err
+    finally:
+        os.chmod(run, 0o700)
+    assert not os.path.exists(f"{t.ws}/no")
+
+
+def test_bridge_not_enabled(t):
+    repository(t)
+    commands = ["echo $BASH_VERSION-$ZSH_VERSION; cd /; dcf_alias; exit 3", "cd / && pwd", "echo $0 $- && false", "cat"]
+    shells = [s for s in ["bash", "zsh"] if os.path.exists(f"/bin/{s}")]
+    for shell in shells:
+        for command in commands:
+            native = claude(t, command, shell=shell, program=[f"/bin/{shell}", "-c"], SHELL=f"/bin/{shell}")
+            result = claude(t, command, shell=shell, SHELL=f"/bin/{shell}")
+            keys = ["code", "out", "err", "cwd"]
+            assert [vars(result)[k] for k in keys] == [vars(native)[k] for k in keys], (vars(result), vars(native))
+    # For another tool only.
+    enable(t)
+    record(t, t.ws, tools=["codex"])
+    assert claude(t, "uname").ok().out == f"{os.uname().sysname}\n"
+
+
+def bridge_script(t, program):
+    """What `integrate` installs."""
+    assets = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../assets")
+    with open(f"{assets}/claude-bridge.sh") as f:
+        text = f.read()
+    assert text.count("@DCFORGE@") == 1 and text.count("@ENABLED@") == 1
+    text = text.replace("@DCFORGE@", f"'{program}'").replace("@ENABLED@", f"'{t.env['DCFORGE_CONFIG_DIR']}/enabled'")
+    path = f"{t.folder}/a b/claude-bridge"
+    t.write({path: text})
+    os.chmod(path, 0o755)
+    return [path]
+
+
+def test_bridge_script(t):
+    ready(t)
+    program = bridge_script(t, os.path.realpath(t.options.ours))
+    assert claude(t, "uname; exit 4", program=program).out == "Linux\n"
+    assert t.sh(*program, "echo \"$0\"; cat", cwd=t.ws, stdin="x").ok().out.endswith("x")
+
+
+def test_bridge_without_dcforge(t):
+    main = repository(t)
+    t.image()
+    program = bridge_script(t, f"{t.folder}/none/dcforge")
+
+    def works(cwd):
+        result = claude(t, "cd / && echo $BASH_VERSION", program=program, cwd=cwd)
+        assert (result.code, result.cwd) == (0, "/") and result.out.strip(), vars(result)
+
+    def stops(cwd):
+        did_not_run(claude(t, "touch no", program=program, cwd=cwd), 126)
+        assert not os.path.exists(f"{cwd}/no")
+
+    works(t.ws)
+    enable(t)
+    os.makedirs(f"{t.ws}/sub", exist_ok=True)
+    for cwd in [t.ws, f"{t.ws}/sub", main]:
+        stops(cwd)
+    works(t.folder)
+    # Hooks, the status line and MCP servers.
+    assert t.sh(*program, "echo hook; cat", cwd=t.ws, stdin="x").ok().out == "hook\nx"
+    on_host(t.ws, t, "config", "--unset", "dcforge.tasks")
+    stops(t.ws)
+    os.rename(f"{main}/.git", f"{main}/moved")
+    for cwd in [t.ws, main]:
+        stops(cwd)
+    os.rename(f"{main}/moved", f"{main}/.git")
+    os.remove(f"{t.env['DCFORGE_CONFIG_DIR']}/enabled")
+    works(t.ws)
+    on_host(t.ws, t, "config", "dcforge.tasks", "true")
+    stops(t.ws)
+
+
+def test_bridge_session_start(t):
+    repository(t)
+    services = {"db": {"image": t.base, "command": "sleep 1000", "ports": ["5432"]}}
+    t.compose(services=services, customizations={"dcforge": {"hostCommands": ["gh", "special-tool"]}})
+    assert vars(claude_hook(t, "SessionStart").ok())["out"] == ""
+    enable(t)
+    approve(t)
+    result = claude_hook(t, "SessionStart").ok()
+    output = result.json["hookSpecificOutput"]
+    assert output["hookEventName"] == "SessionStart", result.out
+    text = output["additionalContext"]
+    for part in [os.path.realpath(t.ws), "Linux", "special-tool", "app, db", "db:5432->127.0.0.1:", "dcforge task ports"]:
+        assert part in text, (part, text)
+    assert "systemMessage" not in result.json, result.out
+    assert claude(t, "uname", CLAUDE_CODE_SESSION_ID="s-1").ok().out == "Linux\n"
+    sessions = f"{t.env['DCFORGE_RUN_DIR']}/sessions"
+    assert os.listdir(sessions) == ["claude-s-1.json"]
+    # A session in the environment never gets to the host by leaving the repository.
+    result = claude(t, "touch no", cwd=t.folder, CLAUDE_CODE_SESSION_ID="s-1")
+    did_not_run(result)
+    assert "outside" in result.err and not os.path.exists(f"{t.folder}/no")
+    claude(t, "true", cwd=t.folder, CLAUDE_CODE_SESSION_ID="s-2").ok()
+    claude_hook(t, "SessionEnd").ok()
+    assert os.listdir(sessions) == []
+
+
+def approve(t):
+    """The user runs it at a terminal, and removes what it creates."""
+    in_terminal(t, "task up").ok()
+    t.cli("task rm").ok()
+
+
+def test_bridge_session_errors(t):
+    repository(t)
+    enable(t)
+    on_host(t.ws, t, "config", "--unset", "dcforge.tasks")
+    result = claude_hook(t, "SessionStart").ok()
+    assert "dcforge integrate" in result.json["systemMessage"], result.out
+    on_host(t.ws, t, "config", "dcforge.tasks", "true")
+    result = claude_hook(t, "SessionStart").ok()  # There is no configuration.
+    assert "not found" in result.json["systemMessage"], result.out
+    assert "did not start" in result.json["hookSpecificOutput"]["additionalContext"], result.out
+
+
+def test_bridge_session_slow(t):
+    """The environment is still being created when the session starts."""
+    repository(t)
+    t.image(postCreateCommand="test -e quick || sleep 13; touch created")
+    enable(t)
+    t.write({"quick": ""})
+    approve(t)
+    for name in ["quick", "created"]:
+        os.remove(f"{t.ws}/{name}")
+    result = claude_hook(t, "SessionStart").ok()
+    assert result.seconds < 13 and "still being created" in result.json["hookSpecificOutput"]["additionalContext"], vars(result)
+    # It waits for the environment.
+    claude(t, "test -e created").ok()
+
+
+def test_bridge_session_unapproved(t):
+    ready(t)
+    t.cli("task rm").ok()
+    for number, command in enumerate(["touch first", "touch second"]):
+        t.image(initializeCommand=command)
+        result = claude_hook(t, "SessionStart").ok()
+        for text in [result.json["systemMessage"], result.json["hookSpecificOutput"]["additionalContext"]]:
+            assert "'dcforge task up' in a terminal" in text, result.out
+        assert not os.path.exists(f"{t.ws}/{command.split()[1]}")
+        assert ("changed since" in result.json["systemMessage"]) == (number > 0), result.out
+        if number == 0:
+            in_terminal(t, "task up").ok()
+            assert os.path.exists(f"{t.ws}/first")
+
+
+def test_bridge_dcforge(t):
+    """Agents can't affect other tasks."""
+    main = ready(t)
+    other = f"{t.folder}/second/{os.path.basename(t.ws)}"
+    t.workspaces.append(other)
+    on_host(main, t, "worktree", "add", other)
+    t.write({".devcontainer/devcontainer.json": {"image": t.base, "mounts": ["source=v,target=/v,type=volume"], "runArgs": ["--label", "dcforge.test=1"]}}, other)
+    second = t.cli("task up", ws=other).ok().json
+
+    def everything():
+        found = [(c["Id"], c["State"]["Status"], c["State"]["StartedAt"]) for c in t.containers()]
+        return sorted(found), t.docker("volume", "ls", "-q", "--filter", f"label={TASK}={second['taskId']}")
+
+    before = everything()
+    assert len(before[0]) == 2 and before[1], before
+    rm = f"dcforge task rm --task {second['taskId']}"
+    commands = [rm, "dcforge task gc --stopped-days 0", "dcforge task pause", "dcforge integrate claude --remove"]
+    for command in commands + [f"cd sub; {rm}", f"DCFORGE_AGENT= {rm}", f"time {rm}", f"git config --get x; {rm}"]:
+        did_not_run(claude(t, command))
+    assert everything() == before
+    assert second["taskId"] in claude(t, "dcforge task list").ok().out
+
+
+def test_bridge_task_up_unapproved(t):
+    ready(t)
+    t.cli("task rm").ok()
+    t.image(initializeCommand="touch planted")
+    for _ in range(2):
+        result = claude(t, "dcforge task up")
+        assert result.code == 1 and "in a terminal" in result.out + result.err, vars(result)
+    assert not os.path.exists(f"{t.ws}/planted")
+    result = claude_hook(t, "SessionStart").ok()
+    assert "in a terminal" in result.json["systemMessage"] and not os.path.exists(f"{t.ws}/planted")

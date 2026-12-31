@@ -3,12 +3,13 @@
 //! A daemon on the host keeps `docker exec` processes ready. Its clients only need to write in one
 //! folder, so they work in the sandboxes of agents.
 
+mod claude;
 mod client;
 mod daemon;
-#[allow(dead_code)] // Until the bridges of the agents use it.
 pub mod place;
 mod pool;
 mod protocol;
+mod session;
 pub mod settings;
 
 use crate::error::{Error, Result};
@@ -31,6 +32,7 @@ pub fn run_exec(args: &Args, command: &[String]) -> ExitCode {
         cwd: paths::cwd(),
         command: command.join(" "),
         tty: client::has_terminal(),
+        agent: false,
     };
     match client::run(&request) {
         Ok(finished) => {
@@ -46,6 +48,16 @@ pub fn run_exec(args: &Args, command: &[String]) -> ExitCode {
             UNREACHABLE.into()
         }
     }
+}
+
+/// `dcforge bridge claude`.
+pub fn run_claude(line: &str) -> ExitCode {
+    claude::run(line)
+}
+
+/// `dcforge hook claude`.
+pub fn run_claude_hook(event: &str) -> ExitCode {
+    session::run_hook("claude", event)
 }
 
 /// `dcforge daemon`.

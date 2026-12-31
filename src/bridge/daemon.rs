@@ -3,12 +3,13 @@
 //! It never runs anything of a request on the host, never reads a configuration in a workspace, and
 //! never creates an environment: a client can be in a sandbox and the daemon is not.
 
+use super::place::{self, place, Place, Side};
 use super::pool::{self, Pool, Template};
 use super::protocol::{
     input, is_closed, make_pipe, open_pipe, read_frame, reply, set_blocking, write_frame, Finished,
     Marks, Piece, Request,
 };
-use super::{client, config_dir, run_dir, run_file, NOT_ENABLED, UNREACHABLE};
+use super::{client, config_dir, run_dir, run_file, session, NOT_ENABLED, UNREACHABLE};
 use crate::docker::{self, Docker};
 use crate::error::{Error, Result};
 use crate::integrate::repos::{self, Enabled, Repo};
@@ -285,7 +286,10 @@ impl Daemon {
         let finished = self.execute(&request, &mut call);
         let finished = finished.unwrap_or_else(|(code, message)| {
             call.reply(reply::MESSAGE, message.as_bytes());
-            Finished { code, cwd: None }
+            Finished {
+                code,
+                ..Default::default()
+            }
         });
         self.write_log(&call.task, started, finished.code);
         call.reply(reply::FINISHED, finished.to_json().as_bytes());
@@ -312,6 +316,17 @@ impl Daemon {
             let mut environments = lock(&self.environments);
             Arc::clone(environments.entry(base.clone()).or_default())
         };
+        if request.agent {
+            let host = lock(&environment)
+                .host_commands(&base, &repo)
+                .map_err(failed)?;
+            if !matches!(place(&request.command, &host), Place::One(Side::Container)) {
+                return Ok(Finished {
+                    host: Some(host),
+                    ..Default::default()
+                });
+            }
+        }
         let mut is_retry = false;
         loop {
             let started = {
@@ -378,7 +393,7 @@ fn wait_readable(file: &File, wait_ms: i32) {
 
 /// The folders of the sessions of agents.
 fn session_folders() -> Vec<String> {
-    let folder = run_dir().map(|run| format!("{run}/sessions"));
+    let folder = run_dir().map(|run| format!("{run}/{}", session::FOLDER));
     let entries = folder.ok().and_then(|f| std::fs::read_dir(f).ok());
     let entries = entries.into_iter().flatten().flatten();
     let folder = |entry: std::fs::DirEntry| {
@@ -390,7 +405,7 @@ fn session_folders() -> Vec<String> {
 }
 
 /// The innermost folder with a configuration, else that of the repository. Only looks at names.
-fn configured_folder(cwd: &str, root: &str) -> String {
+pub fn configured_folder(cwd: &str, root: &str) -> String {
     let names = [".devcontainer/devcontainer.json", ".devcontainer.json"];
     let folders = Path::new(cwd).ancestors();
     let mut folders = folders.take_while(|f| f.starts_with(root));
@@ -407,7 +422,7 @@ fn top_level(folder: &str) -> Option<String> {
 }
 
 /// Docker for the task. Its log is dropped, because it has commands.
-fn docker(repo: &Repo, task: Option<&Task>) -> Docker {
+pub fn docker(repo: &Repo, task: Option<&Task>) -> Docker {
     Docker {
         path: repo.docker_path.clone().unwrap_or_else(|| "docker".into()),
         args: Vec::new(),
@@ -424,7 +439,7 @@ fn docker(repo: &Repo, task: Option<&Task>) -> Docker {
 }
 
 /// The dev container of the task for the folder, running ones first.
-fn find_container(base: &str, repo: &Repo) -> Result<Option<(Task, Value)>> {
+pub fn find_container(base: &str, repo: &Repo) -> Result<Option<(Task, Value)>> {
     let labels = [TASK_LABEL.to_owned(), WORKSPACE_LABEL.to_owned()];
     const ATTEMPTS: u32 = 5;
     let docker = docker(repo, None);
@@ -552,6 +567,16 @@ impl Environment {
             }
         }
         Err(unreachable("The container does not run commands."))
+    }
+
+    /// What runs on the host, from when the container was created.
+    fn host_commands(&self, base: &str, repo: &Repo) -> Result<Vec<String>> {
+        let ready = self.ready.as_ref().filter(|ready| ready.repo == *repo);
+        if let Some(ready) = ready {
+            return Ok(place::host_commands_of(&ready.container));
+        }
+        let found = find_container(base, repo)?.map(|(_, container)| container);
+        Ok(place::host_commands_of(&found.unwrap_or_default()))
     }
 
     fn connect(&mut self, base: &str, repo: &Repo, call: &mut Call) -> Result<(), Refusal> {
@@ -815,6 +840,7 @@ impl Call {
                             finished = Some(Finished {
                                 code: code.parse().unwrap_or(UNREACHABLE),
                                 cwd: Some(cwd.to_owned()).filter(|c| !c.is_empty()),
+                                host: None,
                             });
                         }
                         open -= 1;
@@ -866,6 +892,7 @@ impl Call {
         Ok(Some(Finished {
             code: u8::try_from(code).unwrap_or(UNREACHABLE),
             cwd: None,
+            host: None,
         }))
     }
 }

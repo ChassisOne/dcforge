@@ -340,7 +340,7 @@ fn container_labels(task: &Task) -> Vec<String> {
 }
 
 /// The containers of the task with all of its Compose project.
-fn task_containers(task: &Task, docker: &Docker) -> Result<Vec<Value>> {
+pub fn task_containers(task: &Task, docker: &Docker) -> Result<Vec<Value>> {
     let containers = docker.containers(&container_labels(task))?;
     let project = containers.iter().find_map(|c| label(c, PROJECT_LABEL));
     match project {

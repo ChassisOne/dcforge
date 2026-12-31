@@ -1,7 +1,7 @@
 //! What the client and the daemon say to each other. Each request has a folder with the request and
 //! a named pipe for each direction, which sandboxes permit, unlike sockets.
 
-use crate::js::{get_str, Obj};
+use crate::js::{get_str, str_list, Obj};
 use serde_json::{json, Value};
 use std::ffi::CString;
 use std::fs::File;
@@ -71,11 +71,13 @@ pub struct Request {
     pub cwd: String,
     pub command: String,
     pub tty: bool,
+    /// From the bridge of an agent: a command with something for the host does not run.
+    pub agent: bool,
 }
 
 impl Request {
     pub fn to_json(&self) -> String {
-        json!({"version": self.version, "cwd": self.cwd, "command": self.command, "tty": self.tty})
+        json!({"version": self.version, "cwd": self.cwd, "command": self.command, "tty": self.tty, "agent": self.agent})
             .to_string()
     }
 
@@ -87,6 +89,7 @@ impl Request {
             cwd: get("cwd")?,
             command: get("command")?,
             tty: value.get("tty").and_then(Value::as_bool)?,
+            agent: value.get("agent").and_then(Value::as_bool)?,
         })
     }
 }
@@ -97,11 +100,13 @@ pub struct Finished {
     pub code: u8,
     /// Its folder at the end, if that is known.
     pub cwd: Option<String>,
+    /// If the command did not run because of these: what runs on the host.
+    pub host: Option<Vec<String>>,
 }
 
 impl Finished {
     pub fn to_json(&self) -> String {
-        json!({"code": self.code, "cwd": self.cwd}).to_string()
+        json!({"code": self.code, "cwd": self.cwd, "host": self.host}).to_string()
     }
 
     pub fn parse(data: &[u8]) -> Option<Self> {
@@ -109,6 +114,9 @@ impl Finished {
         Some(Finished {
             code: u8::try_from(value["code"].as_u64()?).ok()?,
             cwd: value["cwd"].as_str().map(str::to_owned),
+            host: value["host"]
+                .is_array()
+                .then(|| str_list(value.get("host"))),
         })
     }
 }
@@ -258,6 +266,7 @@ mod tests {
             cwd: "/a b".into(),
             command: "echo 'x\ny'".into(),
             tty: true,
+            agent: true,
         };
         assert_eq!(Request::parse(&request.to_json()), Some(request));
         assert_eq!(Request::parse("{}"), None);

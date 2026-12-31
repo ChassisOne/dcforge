@@ -670,6 +670,8 @@ pub fn main(args: Vec<String>) -> ExitCode {
         "down" => Ok(run_stop(&args, true)),
         "daemon" => Ok(bridge::run_daemon()),
         "bridge exec" => Ok(bridge::run_exec(&args, positionals)),
+        "bridge claude" => Ok(bridge::run_claude(&positionals[0])),
+        "hook claude" => Ok(bridge::run_claude_hook(&positionals[0])),
         "completion" => match completion::script(&positionals[0]) {
             Some(script) => {
                 print!("{script}");

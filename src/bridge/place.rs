@@ -2,6 +2,7 @@
 //! of the host or change files of Git that containers can't write.
 
 use crate::js::{str_list, Obj};
+use serde_json::Value;
 
 /// Set for what agents run on the host.
 pub const AGENT_VARIABLE: &str = "DCFORGE_AGENT";
@@ -97,12 +98,20 @@ pub fn host_commands(config: &Obj) -> Vec<String> {
     commands
 }
 
+/// From the label of the dev container.
+pub fn host_commands_of(container: &Value) -> Vec<String> {
+    let label = container["Config"]["Labels"][HOST_COMMANDS_LABEL].as_str();
+    let list = label.and_then(|text| serde_json::from_str::<Vec<String>>(text).ok());
+    list.unwrap_or_else(|| host_commands(&Obj::new()))
+}
+
 pub fn place(command: &str, host: &[String]) -> Place {
     let rules = Rules { host };
     rules.place(command).unwrap_or_else(Place::Refuse)
 }
 
 /// The simple commands of a flat chain, as words. None if it has other structure.
+#[allow(dead_code)] // Until the hook of Codex uses it.
 pub fn simple_commands(command: &str) -> Option<Vec<Vec<String>>> {
     let list = parse(command).ok()?;
     let mut commands = Vec::new();
@@ -516,6 +525,7 @@ struct Word {
     /// Without quotes.
     text: String,
     /// Whether the shell replaces something in it.
+    #[allow(dead_code)] // Like `simple_commands`.
     expands: bool,
 }
 
@@ -1227,6 +1237,74 @@ mod tests {
                 place(&command[..end], &defaults());
                 simple_commands(&command[..end]);
             }
+        }
+    }
+
+    /// The daemon uses it, and a panic would end that.
+    #[test]
+    fn takes_any_text() {
+        const PIECES: &[&str] = &[
+            "git push",
+            "gh",
+            "dcforge task rm",
+            "make",
+            "cd ü",
+            " ",
+            "\n",
+            "'",
+            "\"",
+            "\\",
+            "`",
+            "$(",
+            "${",
+            ")",
+            "}",
+            "(",
+            "{",
+            "&&",
+            "||",
+            "|",
+            ";",
+            "&",
+            "<<E",
+            "<<-'E'",
+            "E",
+            "<(",
+            ">",
+            ">&",
+            "#",
+            "=",
+            "[[",
+            "]]",
+            "if",
+            "fi",
+            "case x in",
+            "esac",
+            "$((",
+            "))",
+            "é",
+            "\0",
+            "for i in",
+            "do",
+            "done",
+            "eval",
+        ];
+        let host = host_commands(&Obj::new());
+        let mut state: u64 = 1;
+        let mut random = |max: usize| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as usize % max
+        };
+        for _ in 0..50_000 {
+            let text: String = (0..random(12))
+                .map(|_| PIECES[random(PIECES.len())])
+                .collect();
+            let _ = (place(&text, &host), simple_commands(&text));
+        }
+        for piece in PIECES {
+            let _ = place(&piece.repeat(20_000), &host);
         }
     }
 }

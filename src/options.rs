@@ -689,6 +689,18 @@ const COMMANDS: &[CommandInfo] = &[
         about: HIDDEN,
     },
     CommandInfo {
+        name: "bridge claude",
+        flags: &[],
+        positionals: ("<line>", 1, 1),
+        about: HIDDEN,
+    },
+    CommandInfo {
+        name: "hook claude",
+        flags: &[],
+        positionals: ("<session-start|session-end>", 1, 1),
+        about: HIDDEN,
+    },
+    CommandInfo {
         name: "completion",
         flags: &[],
         positionals: ("<bash|zsh|fish>", 1, 1),
@@ -850,7 +862,7 @@ fn similar(unknown: &str, command: Option<&str>) -> Option<String> {
 pub const GROUPS: [&str; 3] = ["features", "templates", "task"];
 
 fn is_group(name: &str) -> bool {
-    GROUPS.contains(&name) || name == "bridge"
+    GROUPS.contains(&name) || ["bridge", "hook"].contains(&name)
 }
 
 /// Parses like yargs, which upstream uses. The values are validated by clap later.
@@ -1363,7 +1375,7 @@ mod tests {
 
     #[test]
     fn commands_are_hidden() {
-        for name in ["daemon", "bridge exec"] {
+        for name in ["daemon", "bridge exec", "bridge claude", "hook claude"] {
             assert!(find_command(name).is_some(), "{name}");
         }
         let shown = [

@@ -20,6 +20,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// How long the daemon can take to open the output.
 const PATIENCE: Duration = Duration::from_secs(2);
 
+/// For all agents.
 pub const BLOCKED: &str =
     "The sandbox blocks the task environment. The command did not run. Run 'dcforge integrate' again in a terminal.";
 
@@ -291,7 +292,10 @@ fn transfer(tty: bool, to_daemon: File, from_daemon: File) -> Finished {
 }
 
 fn print_output(from_daemon: File) -> Finished {
-    let failed = |code: u8| Finished { code, cwd: None };
+    let failed = |code: u8| Finished {
+        code,
+        ..Default::default()
+    };
     let mut from_daemon = std::io::BufReader::new(from_daemon);
     loop {
         let (kind, data) = match read_frame(&mut from_daemon) {
