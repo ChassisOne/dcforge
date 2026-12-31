@@ -13,7 +13,7 @@ use crate::log::{Level, Log};
 use crate::metadata::{self, Metadata};
 use crate::process::read_chunks;
 use crate::subst::Context;
-use crate::task::{self, Task};
+use crate::task::{self, approval::Guard, Task};
 use crate::{compose, lifecycle, oci, paths, stop, worktree};
 use serde_json::{json, Value};
 use std::cell::OnceCell;
@@ -36,8 +36,11 @@ pub struct Options {
     pub lifecycle: lifecycle::Options,
     /// The task if the environment is that of one.
     pub task: Option<Task>,
+    /// Stops if somebody changes the configuration of the task in the meantime.
+    pub guard: Option<Guard>,
 }
 
+#[derive(Default)]
 pub struct Success {
     pub container_id: String,
     pub compose_project: Option<String>,
@@ -73,7 +76,13 @@ pub fn up(options: &Options, docker: &Docker, oci: &oci::Client) -> Result<Succe
 
     let additional = &options.build.additional_features;
     ensure_no_disallowed_features(&config.config, additional, Some(&id_labels), docker, oci)?;
+    if let Some(guard) = &options.guard {
+        guard.check(docker)?;
+    }
     if lifecycle::run_initialize_command(&config.config, &docker.cwd, &docker.log)? {
+        if let Some(guard) = &options.guard {
+            guard.check_after_command(docker)?;
+        }
         existing = docker.find_container(&id_labels)?; // The command could have changed it.
     }
 
@@ -295,6 +304,7 @@ impl Up<'_> {
             args.push("--no-recreate".into());
         }
         args.extend(project.services_to_run());
+        self.check_guard()?;
         self.docker.compose_show(&args).map_err(|e| {
             if is_new {
                 if let Err(e) = stop::remove_project(name, self.docker) {
@@ -546,6 +556,7 @@ impl Up<'_> {
             image.names[0].clone()
         };
         let args = self.run_args(&merged, &own, &name, &details, image.label.as_deref())?;
+        self.check_guard()?;
         let result = RunClient::start(self.docker, &args);
         // `docker run` can also fail after creating the container.
         self.container = self.docker.find_container(self.id_labels)?;
@@ -554,6 +565,11 @@ impl Up<'_> {
         }
         self.run_client = Some(result?);
         Ok(image.metadata)
+    }
+
+    fn check_guard(&self) -> Result<()> {
+        let guard = self.options.guard.as_ref();
+        guard.map_or(Ok(()), |guard| guard.check(self.docker))
     }
 
     /// Removes the container if it never started, for example because a port is in use. One that

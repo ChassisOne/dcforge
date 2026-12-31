@@ -118,6 +118,7 @@ pub(crate) fn up_options(args: &Args, location: Location, secrets: Obj) -> up::O
         container: args.container_options(),
         lifecycle: args.lifecycle_options(secrets),
         task: None,
+        guard: None,
     }
 }
 

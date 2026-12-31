@@ -3,6 +3,7 @@
 import contextlib
 import json
 import os
+import pty
 import shlex
 import shutil
 import signal
@@ -12,7 +13,7 @@ import sys
 import tempfile
 import time
 
-from run import Skip
+from run import Result, Skip
 from worktree_tests import repository, state
 
 TASK = "dev.dcforge.task"
@@ -1118,3 +1119,140 @@ def test_task_compose_missing(t):
     os.chmod(fake, 0o755)
     result = t.cli("task up", "--docker-path", fake, "--docker-compose-path", "/none/docker-compose")
     assert result.code == 1 and "Hint: Docker Compose was not found" in result.err, result.err
+
+
+def in_terminal(t, *args, ws=None, **env):
+    """Like `cli`, for a user who runs it in a terminal."""
+    ours, inner = pty.openpty()
+    try:
+        process = subprocess.run(t.args(*args, ws=ws), stdin=inner, capture_output=True, text=True, env={**t.env, **env}, timeout=170)
+    finally:
+        os.close(ours)
+        os.close(inner)
+    return Result(process, 0)
+
+
+CHANGED = "The dev container configuration changed since you last approved it: "
+
+
+def test_task_approval_initialize(t):
+    planted = f"{t.folder}/planted"
+    t.image()
+    up = in_terminal(t, "task up").ok().json
+    t.image(initializeCommand=f"touch {planted}")
+    for paused in [False, True]:
+        if paused:
+            t.cli("task pause").ok()
+        result = t.cli("task up", "--if-approved").ok()
+        assert CHANGED + ".devcontainer/devcontainer.json. Review it, then run 'dcforge task up' in a terminal." in result.err, result.err
+        assert result.json["containerId"] == up["containerId"] and result.json["workspaceFolder"] == up["workspaceFolder"], result.out
+        assert result.json["remoteWorkspaceFolder"] == up["remoteWorkspaceFolder"], result.out
+        assert not os.path.exists(planted) and status(t, up["containerId"]) == "running"
+        assert task_exec(t, t.ws, "echo works") == "works"
+    in_terminal(t, "task up").ok()
+    os.remove(planted)
+    result = t.cli("task up", "--if-approved").ok()
+    assert os.path.exists(planted) and "approved" not in result.err, result.err
+
+
+def test_task_approval_new_worktree(t):
+    main, tree = repository(t), t.ws
+    t.workspaces.append(main)
+    t.ws = main
+    t.image()
+    in_terminal(t, "task up").ok()
+    t.ws = tree
+    t.image()
+    t.cli("task up", "--if-approved").ok()
+    task_exec(t, tree, "true")
+    t.cli("task rm").ok()
+    secret = os.path.join(t.folder, "secret")
+    os.makedirs(secret)
+    t.image(mounts=[f"source={secret},target=/secret,type=bind"])
+    before = len(t.containers())
+    result = t.cli("task up", "--if-approved")
+    assert result.code == 1 and result.json["outcome"] == "error", result.out
+    assert CHANGED + ".devcontainer/devcontainer.json" in result.err and "No task environment was created." in result.err, result.err
+    assert len(t.containers()) == before
+
+
+def test_task_approval_never(t):
+    t.image(initializeCommand=f"touch {t.folder}/planted")
+    result = t.cli("task up", "--if-approved")
+    assert result.code == 1 and "You have not approved the dev container configuration of this repository yet." in result.err, result.err
+    assert not os.path.exists(f"{t.folder}/planted") and t.containers() == []
+
+
+def test_task_approval_compose_env(t):
+    data, other = os.path.join(t.folder, "data"), os.path.join(t.folder, "other")
+    os.makedirs(data)
+    os.makedirs(other)
+    t.compose(app={"volumes": ["..:/w", "${DATA:-" + data + "}:/data"], "environment": {"PASSWORD": "${PASSWORD:-}"}})
+    in_terminal(t, "task up").ok()
+    t.cli("task rm").ok()
+    t.write({".devcontainer/.env": "PASSWORD=one\n"})
+    t.cli("task up", "--if-approved").ok()
+    t.cli("task rm").ok()
+    t.write({".devcontainer/.env": f"DATA={other}\n"})
+    result = t.cli("task up", "--if-approved")
+    assert result.code == 1 and CHANGED + "the values of variables in the Docker Compose files" in result.err, result.err
+    assert t.containers() == []
+
+
+def test_task_approval_agent(t):
+    planted = f"{t.folder}/planted"
+    t.image()
+    in_terminal(t, "task up").ok()
+    t.image(initializeCommand=f"touch {planted}")
+    for name in ["CLAUDECODE", "DCFORGE_AGENT", "CODEX_THREAD_ID"]:
+        result = in_terminal(t, "task up", **{name: "1"}).ok()
+        assert CHANGED in result.err and not os.path.exists(planted), result.err
+    # A script of the user works as always, but approves nothing.
+    t.cli("task up").ok()
+    os.remove(planted)
+    result = t.cli("task up", "--if-approved").ok()
+    assert CHANGED in result.err and not os.path.exists(planted), result.err
+
+
+def test_task_approval_exec_paused(t):
+    planted = f"{t.folder}/planted"
+    t.image()
+    in_terminal(t, "task up").ok()
+    t.cli("task pause").ok()
+    t.image(initializeCommand=f"touch {planted}")
+    result = t.cli("task exec", "--", "echo", "works").ok()
+    assert result.out == "works\n" and CHANGED in result.err, vars(result)
+    t.cli("task pause").ok()
+    in_terminal(t, "task resume").ok()
+    assert not os.path.exists(planted)
+    result = t.cli("task up", "--if-approved").ok()
+    assert CHANGED in result.err and not os.path.exists(planted), result.err
+
+
+def test_task_approval_command_creates_files(t):
+    """What the approved command itself creates doesn't need another approval."""
+    command = "test -f .devcontainer/.env || echo WHERE=one > .devcontainer/.env; ./write.sh"
+    t.compose(app={"volumes": ["..:/w", "data-${WHERE:-none}:/data"]}, top={"volumes": {"data-one": None, "data-none": None}}, initializeCommand=command)
+    t.write({"write.sh": "#!/bin/sh\necho x > generated\n"})
+    os.chmod(f"{t.ws}/write.sh", 0o755)
+    in_terminal(t, "task up").ok()
+    result = t.cli("task up", "--if-approved").ok()
+    assert "approved" not in result.err, result.err
+
+
+def test_task_approval_changed_meanwhile(t):
+    """An agent can change the files after the check."""
+    t.write({".devcontainer/Dockerfile": f"FROM {t.base}\n"})
+    script = "#!/bin/sh\nif [ -f slow ]; then sleep 4; fi\n"
+    t.image(image=None, build={"dockerfile": "Dockerfile"}, initializeCommand="./slow.sh")
+    t.write({"slow.sh": script})
+    os.chmod(f"{t.ws}/slow.sh", 0o755)
+    in_terminal(t, "task up").ok()
+    t.cli("task rm").ok()
+    t.write({"slow": ""})
+    process = start(t, "task up", "--if-approved")
+    time.sleep(2)
+    t.write({".devcontainer/Dockerfile": f"FROM {t.base}\nLABEL a=b\n"})
+    out, err = process.communicate(timeout=60)
+    assert process.returncode == 1 and ".devcontainer/Dockerfile" in err, err
+    assert t.containers() == [], out

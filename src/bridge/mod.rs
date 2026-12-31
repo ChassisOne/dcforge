@@ -9,6 +9,7 @@ mod daemon;
 pub mod place;
 mod pool;
 mod protocol;
+pub mod settings;
 
 use crate::error::{Error, Result};
 use crate::options::Args;

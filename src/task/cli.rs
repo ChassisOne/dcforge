@@ -1,5 +1,7 @@
 //! The commands of `dcforge task`.
 
+use super::approval::{self, Guard};
+use super::start::start_existing;
 use super::state::{self, TaskState};
 use super::{git_view, ports, protect, workspace, Task, TaskLock, TASK_LABEL, WORKSPACE_LABEL};
 use crate::cli::{
@@ -12,7 +14,7 @@ use crate::error::{Error, Result};
 use crate::js::Obj;
 use crate::log::{Level, Log};
 use crate::options::Args;
-use crate::{container, exec, host_share, lockfile, oci, paths, process, stop, up, worktree};
+use crate::{container, exec, host_share, lockfile, paths, process, stop, up, worktree};
 use serde_json::{json, Value};
 use std::io::Write;
 use std::process::ExitCode;
@@ -93,8 +95,47 @@ fn docker(args: &Args, task: Option<&Task>) -> Docker {
     }
 }
 
-/// `up` for the task. The caller has its lock.
-fn task_up(task: &Task, args: &Args, docker: &Docker, oci: &oci::Client) -> Result<up::Success> {
+/// Who wants the environment.
+#[derive(PartialEq)]
+enum Consent {
+    /// Somebody at a terminal, who approves the configuration with that.
+    User,
+    /// A script of the user, which approves nothing.
+    Script,
+    /// An agent or a hook, or a user who might not know that the configuration changed.
+    OnlyApproved,
+}
+
+/// Creates or starts the environment. With a configuration that is not approved, it only starts
+/// what is there and returns None. The caller has the lock of the task.
+fn bring_up(
+    task: &Task,
+    args: &Args,
+    docker: &Docker,
+    consent: &Consent,
+) -> Result<Option<up::Success>> {
+    let guard = match consent {
+        Consent::User => Some(Guard::of_user(task, docker)),
+        Consent::Script => None,
+        Consent::OnlyApproved => {
+            let now = approval::fingerprint(task, docker);
+            if let Some(hint) = approval::hint(task, &now) {
+                if docker.find_container(&task.id_labels())?.is_none() {
+                    let text = format!("{hint} No task environment was created.");
+                    return Err(Error::described(text));
+                }
+                docker.log.write(&hint, Level::Warning);
+                start_existing(task, docker)?;
+                return Ok(None);
+            }
+            Some(Guard::of_approved(task, now?))
+        }
+    };
+    task_up(task, args, docker, guard).map(Some)
+}
+
+/// `up` for the task.
+fn task_up(task: &Task, args: &Args, docker: &Docker, guard: Option<Guard>) -> Result<up::Success> {
     if let Some(container) = docker.find_container(&task.id_labels())? {
         workspace::check_schema(&container)?;
     }
@@ -111,7 +152,8 @@ fn task_up(task: &Task, args: &Args, docker: &Docker, oci: &oci::Client) -> Resu
     // It would become part of the changes of the task.
     options.build.lockfile_mode = lockfile::Mode::ReadOnly;
     options.task = Some(task.clone());
-    up::up(&options, docker, oci)
+    options.guard = guard;
+    up::up(&options, docker, &args.oci(&docker.log)?)
 }
 
 /// The defaults of `up` and `exec`.
@@ -144,9 +186,23 @@ fn run_up(args: &Args, must_exist: bool) -> ExitCode {
         if must_exist {
             dev_container(&task, &docker)?;
         }
-        let up = task_up(&task, args, &docker, &args.oci(&docker.log)?)?;
+        let consent = if must_exist || args.bool("if-approved") || approval::is_agent() {
+            Consent::OnlyApproved
+        } else if process::stdin_is_terminal() {
+            Consent::User
+        } else {
+            Consent::Script
+        };
+        let up = bring_up(&task, args, &docker, &consent)?;
         prepare_protection(&task, &docker);
-        protect::check_task(&docker, &task.id, &dev_container(&task, &docker)?)?;
+        let container = dev_container(&task, &docker)?;
+        protect::check_task(&docker, &task.id, &container)?;
+        let up = up.unwrap_or_else(|| up::Success {
+            container_id: docker::id(&container).to_owned(),
+            compose_project: label(&container, PROJECT_LABEL).map(str::to_owned),
+            remote_workspace_folder: Some(task.workspace.clone()),
+            ..Default::default()
+        });
         let ports = ports(&task, &docker)?;
         Ok(up_entries(&task, up, ports))
     });
@@ -239,7 +295,7 @@ fn running(task: &Task, args: &Args, docker: &Docker) -> Result<Value> {
         if !is_running(&dev_container(task, docker)?) {
             let text = format!("Resuming task {}.", task.name());
             docker.log.write(&text, Level::Info);
-            task_up(task, args, docker, &args.oci(&docker.log)?)?;
+            bring_up(task, args, docker, &Consent::OnlyApproved)?;
         }
         dev_container(task, docker)
     };

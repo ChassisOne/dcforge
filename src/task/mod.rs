@@ -1,6 +1,7 @@
 //! Task environments: each workspace folder, usually a Git worktree, has its own dev container,
 //! Docker Compose project, ports and volumes. What belongs to a task is only known by its labels.
 
+pub mod approval;
 pub mod cli;
 pub mod compose;
 pub mod git_view;

@@ -23,7 +23,7 @@ pub struct Options {
 }
 
 /// The commands of a hook, with names when they run in parallel.
-fn parse_command(command: &Value) -> Vec<(Option<String>, Vec<String>)> {
+pub fn parse_command(command: &Value) -> Vec<(Option<String>, Vec<String>)> {
     let single = |v: &Value| match v {
         Value::String(s) if !s.trim().is_empty() => {
             Some(vec!["/bin/sh".into(), "-c".into(), s.clone()])

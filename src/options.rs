@@ -603,7 +603,16 @@ const COMMANDS: &[CommandInfo] = &[
     },
     CommandInfo {
         name: "task up",
-        flags: &[DOCKER_FLAGS, TASK_FLAGS, COMMON],
+        flags: &[
+            DOCKER_FLAGS,
+            TASK_FLAGS,
+            COMMON,
+            &[(
+                "if-approved",
+                Bool(false),
+                "Only use a configuration that you have used with 'task up' in a terminal before. With another one, only start what is there. Always on for agents.",
+            )],
+        ],
         positionals: NO_POSITIONALS,
         about: "Create or start the environment of a task: a workspace folder, usually a Git worktree",
     },

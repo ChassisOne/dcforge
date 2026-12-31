@@ -2,22 +2,19 @@
 //! on this computer. Sandboxes of agents can change the mark, but not the record, so a changed mark
 //! is an error and never a reason to run commands on the host.
 
-use crate::bridge;
+use crate::bridge::{self, settings};
 use crate::docker::Docker;
 use crate::error::{Error, Result};
 use crate::js::{str_list, Obj};
 use crate::log::Log;
 use crate::{paths, process, worktree};
 use serde_json::{json, Value};
-use std::fs::File;
-use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::process::Command;
 
 const FILE: &str = "repos.json";
 /// The `.git` folders, one in each line, for scripts that can't read JSON.
 const LIST: &str = "enabled";
-const VERSION: u64 = 1;
 
 #[derive(Debug)]
 pub enum Enabled {
@@ -137,7 +134,7 @@ impl Records {
     }
 
     fn enable(&self, folder: &str, tool: &str, docker: &Docker) -> Result<()> {
-        let _lock = self.lock()?;
+        let _lock = settings::lock(&self.path(FILE))?;
         let (root, common) = repository(folder)?;
         let mut repos = self.read()?;
         let old = repos.get(&common).unwrap_or(&Value::Null);
@@ -157,7 +154,7 @@ impl Records {
     }
 
     fn disable(&self, folder: &str, tool: &str) -> Result<bool> {
-        let _lock = self.lock()?;
+        let _lock = settings::lock(&self.path(FILE))?;
         let (root, common) = repository(folder)?;
         let mut repos = self.read()?;
         if let Some(old) = repos.get(&common) {
@@ -183,60 +180,24 @@ impl Records {
 
     /// The values of the `.git` folders.
     fn read(&self) -> Result<Obj> {
-        let path = self.path(FILE);
-        let text = match std::fs::read_to_string(&path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Obj::new()),
-            text => text.map_err(|e| Error::open(&e, &path))?,
-        };
-        let error = |why: &str| Error::described(format!("'{path}' can't be used: {why}"));
-        let value: Value = serde_json::from_str(&text).map_err(|e| error(&e.to_string()))?;
-        if value["version"].as_u64() != Some(VERSION) {
-            return Err(error("It is from another version of dcforge."));
-        }
-        let repos = value["repos"].as_object();
-        repos
-            .cloned()
-            .ok_or_else(|| error("It has no repositories."))
+        let value = settings::read(&self.path(FILE))?.unwrap_or_default();
+        Ok(value["repos"].as_object().cloned().unwrap_or_default())
     }
 
     fn write(&self, repos: &Obj) -> Result<()> {
-        let value = json!({"version": VERSION, "repos": repos});
         let list = repos.keys().fold(String::new(), |list, c| list + c + "\n");
-        self.replace(FILE, &format!("{value:#}\n"))?;
-        self.replace(LIST, &list)
-    }
-
-    fn replace(&self, name: &str, text: &str) -> Result<()> {
-        let path = self.path(name);
-        let new = format!("{path}.new");
-        paths::write_new(new.as_ref(), text.as_bytes(), 0o600)?;
-        std::fs::rename(&new, &path).map_err(|e| Error::open(&e, &path))
+        settings::write(&self.path(FILE), "repos", repos.clone())?;
+        settings::replace(&self.path(LIST), &list)
     }
 
     fn is_listed(&self, common: &str) -> bool {
         let list = std::fs::read_to_string(self.path(LIST));
         list.is_ok_and(|list| list.lines().any(|line| line == common))
     }
-
-    /// Waits for other processes that change the records.
-    fn lock(&self) -> Result<File> {
-        let path = self.path("repos.lock");
-        let mut options = std::fs::OpenOptions::new();
-        options.create(true).truncate(false).write(true);
-        let file = options.open(&path).map_err(|e| Error::open(&e, &path))?;
-        // SAFETY: The file is open.
-        while unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
-            let e = std::io::Error::last_os_error();
-            if e.kind() != std::io::ErrorKind::Interrupted {
-                return Err(e.into());
-            }
-        }
-        Ok(file)
-    }
 }
 
 /// The `.git` folder of the worktree or repository, without symbolic links.
-fn common_dir(root: &str) -> Option<String> {
+pub fn common_dir(root: &str) -> Option<String> {
     let (_, common) = worktree::repository(root)?;
     let common = std::fs::canonicalize(common).ok()?;
     Some(common.to_string_lossy().into_owned())
