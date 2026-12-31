@@ -597,6 +597,11 @@ pub fn changed_text(names: &[String]) -> String {
     )
 }
 
+fn not_known(what: &str, error: impl std::fmt::Display) -> String {
+    let error = error.to_string();
+    format!("{what} is not known: {}.", error.trim_end_matches('.'))
+}
+
 /// For the user, about a configuration that is not approved.
 pub fn hint(task: &Task, now: &Result<Fingerprint>) -> Option<String> {
     let why = match now.as_ref().map(|now| check(task, now)) {
@@ -605,8 +610,8 @@ pub fn hint(task: &Task, now: &Result<Fingerprint>) -> Option<String> {
         Ok(Ok(Approval::Never)) => {
             "You have not approved the dev container configuration of this repository yet.".into()
         }
-        Ok(Err(e)) => format!("What you approved is not known: {e}"),
-        Err(e) => format!("What the dev container configuration uses is not known: {e}"),
+        Ok(Err(e)) => not_known("What you approved", e),
+        Err(e) => not_known("What the dev container configuration uses", e),
     };
     Some(format!(
         "{why} Review it, then run 'dcforge task up' in a terminal."
@@ -884,6 +889,16 @@ mod tests {
             compose: OnceLock::new(),
             podman: OnceLock::new(),
             task: None,
+        }
+    }
+
+    #[test]
+    fn error_in_sentence() {
+        for text in ["No such program", "No such program."] {
+            assert_eq!(
+                not_known("This", text),
+                "This is not known: No such program."
+            );
         }
     }
 

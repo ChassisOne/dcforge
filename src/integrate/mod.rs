@@ -121,12 +121,13 @@ fn describe(outcome: &Outcome, tool: &str, is_dry: bool) -> String {
         }
         text
     };
+    let (others, loose) = (list(false), list(true));
     let mut text = match (outcome.changes.is_empty(), is_dry) {
         (true, _) => "Nothing has to be changed.\n".to_owned(),
-        (false, true) => format!("It would change:\n{}", list(false)),
-        (false, false) => format!("Changed:\n{}", list(false)),
+        _ if others.is_empty() => String::new(),
+        (false, true) => format!("It would change:\n{others}"),
+        (false, false) => format!("Changed:\n{others}"),
     };
-    let loose = list(true);
     if !loose.is_empty() {
         text += &format!("\nThis allows more in the sandbox of {}. Commands reach the task environment through this folder:\n{loose}", name(tool));
     }
@@ -148,7 +149,7 @@ fn describe(outcome: &Outcome, tool: &str, is_dry: bool) -> String {
             text += &format!("  {}. {step}\n", index + 1);
         }
     }
-    text
+    text.trim_start().to_owned()
 }
 
 fn name(tool: &str) -> &'static str {
@@ -548,4 +549,32 @@ fn write_script(path: &str) -> Result<()> {
     let new = format!("{path}.{}", paths::unique_name());
     paths::write_new(new.as_ref(), text.as_bytes(), 0o755)?;
     std::fs::rename(&new, path).map_err(|e| Error::open(&e, path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn describes_only_what_there_is() {
+        let change = |loosens_sandbox| Change {
+            file: "/f".into(),
+            setting: "a".into(),
+            what: What::Add(1.into()),
+            loosens_sandbox,
+        };
+        let text = |changes| {
+            let outcome = Outcome {
+                changes,
+                next_steps: Vec::new(),
+                approved: None,
+                keeps_settings: false,
+            };
+            describe(&outcome, "claude", false)
+        };
+        assert_eq!(text(vec![change(false)]), "Changed:\n  /f\n    + a = 1\n");
+        let loose = text(vec![change(true)]);
+        assert!(loose.starts_with("This allows more in the sandbox of Claude Code."));
+        assert!(text(Vec::new()).starts_with("Nothing has to be changed."));
+    }
 }

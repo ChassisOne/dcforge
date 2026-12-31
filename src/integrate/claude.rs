@@ -79,6 +79,11 @@ impl Claude {
     /// What is missing in the settings of the user.
     pub fn changes(&self, backup: &str) -> Result<Vec<Change>> {
         let mut changes = edit::plan(&self.file(), self.wanted()?, backup)?;
+        // Another repository may have the sandbox on.
+        let is_ours = |c: &Change| {
+            c.setting == SANDBOX && matches!(&c.what, What::Remove(v) if *v == self.run_dir)
+        };
+        changes.retain(|c| !is_ours(c));
         for change in &mut changes {
             change.loosens_sandbox =
                 change.setting == SANDBOX && matches!(change.what, What::Add(_));
@@ -180,6 +185,19 @@ mod tests {
             let error = setup.changes().unwrap_err().to_string();
             assert!(error.contains("/other") && error.contains(name), "{error}");
         }
+    }
+
+    #[test]
+    fn keeps_sandbox_for_other_repositories() {
+        let setup = Setup::new();
+        let on = json!({"sandbox": {"enabled": true}});
+        setup.write("repo/.claude/settings.local.json", &on);
+        setup.apply();
+        // Another repository, with the sandbox off.
+        std::fs::remove_file(setup.folder.0.join("repo/.claude/settings.local.json")).unwrap();
+        assert_eq!(setup.apply(), 0);
+        let allowed = &setup.user()["sandbox"]["filesystem"]["allowWrite"];
+        assert_eq!(allowed, &json!(["/tmp/dcforge-7"]));
     }
 
     #[test]
