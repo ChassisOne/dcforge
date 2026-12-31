@@ -618,6 +618,18 @@ def test_task_git_protected_compose(t):
     assert task_exec(t, t.ws, "git config a.b") == "c"
 
 
+def test_task_git_checked_fast(t):
+    """Nothing is mounted again as long as the files stay the same."""
+    needs_helper(t)
+    repository(t)
+    t.image()
+    t.cli("task up").ok()
+    t.cli("task exec", "true").ok()
+    for _ in range(5):
+        log = t.cli("task exec", "--log-level", "debug", "true").ok().err
+        assert " run --rm" not in log and " inspect " in log, log
+
+
 def test_task_git_main_checkout(t):
     main = repository(t)
     t.ws = main

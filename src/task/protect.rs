@@ -57,7 +57,10 @@ pub fn guarded(mounts: &Value) -> Vec<Guarded> {
         })
     };
     let files = mounts.iter().filter(|(m, ro)| *ro && is_over_itself(m));
-    files.map(|(m, _)| m.clone()).collect()
+    let mut files: Vec<_> = files.map(|(m, _)| m.clone()).collect();
+    // Docker lists them in another order each time.
+    files.sort_unstable_by(|a, b| a.target.cmp(&b.target));
+    files
 }
 
 /// Inode and change time of each file, and only the inode of folders. None if there is nothing.
@@ -344,6 +347,21 @@ mod tests {
             let twice = found.iter().filter(|f| f.source == format!("{tree}/.git"));
             assert_eq!(twice.count(), pointers * 2, "{found:?}");
         }
+    }
+
+    /// Docker lists the mounts in another order each time.
+    #[test]
+    fn same_in_any_order() {
+        let mut mounts = vec![
+            mount("/r", "/r", false),
+            mount("/r/.git", "/r/.git", false),
+            mount("/r/.git/config", "/r/.git/config", true),
+            mount("/r/.git/hooks", "/r/.git/hooks", true),
+        ];
+        let found = guarded(&details(&mounts));
+        assert_eq!(found.len(), 2);
+        mounts.reverse();
+        assert_eq!(guarded(&details(&mounts)), found);
     }
 
     #[test]
