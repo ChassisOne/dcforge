@@ -259,8 +259,6 @@ An empty `hooks`, `worktrees` or `logs` is created in `.git` if it is missing. I
 For that, dcforge starts a container for a moment, from an image of Debian with a fixed digest. `task up` pulls it once. The container has no network and none of your files, but the rights to change the mounts of the dev container (`SYS_ADMIN`, `SYS_PTRACE` and `SYS_CHROOT`, without AppArmor). If the image can't be pulled, for example offline, and with rootless Podman, whose containers don't permit this, everything else works, and `task up`, `task exec` and commands of agents warn when a file is not protected anymore. `task pause` and then `task resume` protect it again.
 
 - On Linux, files that root creates in the container belong to root on the host too. Git on the host then can't change them. `task up` warns about that: set `remoteUser` to another user. Git older than 2.38 in the container also refuses the worktree as root.
-- With Docker Compose, only the dev container has these mounts, not other services that mount the repository.
-- Branches of other tasks, `packed-refs` and objects are shared and writable. The container can also leave files like `config.lock` behind, which Git on the host then complains about.
 
 This protects from mistakes, not from an attack. The container can write new files in the `.git` of a main checkout, for example `.git/commondir`, which dcforge warns about, and new repositories in the worktree, and Git on the host reads their configuration, which can name programs to run. The same is true for everything in the worktree that you run on the host, such as package scripts and hooks that are part of the project. Review the work of an agent that you don't trust before you use Git or anything else in its folder.
 
