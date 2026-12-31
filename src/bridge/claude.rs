@@ -3,10 +3,9 @@
 
 use super::place::{place, Place, Side, AGENT_VARIABLE};
 use super::protocol::{quote, Request};
-use super::{client, refuse, session, UNREACHABLE};
+use super::{client, refuse, session, without_input, UNREACHABLE};
 use crate::integrate::repos::{Enabled, Repo};
 use crate::{paths, worktree};
-use std::os::fd::AsRawFd;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Command, ExitCode};
@@ -198,10 +197,7 @@ struct Ended {
 impl Runner {
     fn run(&mut self) -> ExitCode {
         if self.bash.no_input {
-            if let Ok(null) = std::fs::File::open("/dev/null") {
-                // SAFETY: Both are open.
-                unsafe { libc::dup2(null.as_raw_fd(), libc::STDIN_FILENO) };
-            }
+            without_input();
         }
         let command = self.bash.command.clone();
         // Commands of dcforge itself also have to work without an environment.

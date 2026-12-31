@@ -216,6 +216,75 @@ impl Tool {
     }
 }
 
+/// Whether a tool runs our hooks. With what the user should do otherwise.
+pub enum Trust {
+    Yes,
+    No(String),
+    Unknown(String),
+}
+
+/// For `dcforge doctor`.
+pub struct Health {
+    pub problems: Vec<String>,
+    pub trust: Trust,
+    /// Why the sandbox of the tool blocks commands, if integrating it again helps.
+    pub blocked: Option<String>,
+    /// The same if the user has to change it.
+    pub sandbox_steps: Vec<String>,
+}
+
+pub fn health(tool: &str, state: &State) -> Result<Health> {
+    let settings = Tool::new(tool, Some(state))?;
+    let changes = settings.changes(&backup()?)?;
+    let missing = changes.iter().filter(|c| matches!(c.what, What::Add(_)));
+    let (loose, missing): (Vec<_>, Vec<_>) = missing.partition(|c| c.loosens_sandbox);
+    let text = |c: &&Change| {
+        format!(
+            "'{}' is missing in '{}', or is from another version.",
+            c.setting, c.file
+        )
+    };
+    let mut problems: Vec<_> = missing.iter().map(text).collect();
+    let (mut trust, mut sandbox_steps) = (Trust::Yes, Vec::new());
+    match &settings {
+        Tool::Claude(claude) => {
+            problems.extend(script_problem(&claude.bridge));
+            if claude.has_no_hooks() {
+                problems.push("Hooks are turned off with 'disableAllHooks', so sessions can't start the environment.".into());
+            }
+        }
+        Tool::Codex(codex) => {
+            trust = codex.trust(&state.root);
+            sandbox_steps = codex.sandbox_steps();
+        }
+        Tool::Orca => {}
+    }
+    let blocked = loose.first().map(|c| {
+        let run_dir = bridge::run_dir().unwrap_or_default();
+        format!("The sandbox of {} is on, but '{}' does not have {run_dir}, so commands can't reach the environment.", name(tool), c.setting)
+    });
+    Ok(Health {
+        problems,
+        trust,
+        blocked,
+        sandbox_steps,
+    })
+}
+
+/// What is wrong with the script that Claude Code starts.
+fn script_problem(path: &str) -> Option<String> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Some(format!(
+            "'{path}' is missing. Without it Claude Code can't run any command."
+        ));
+    };
+    let program = text.lines().find_map(|line| line.strip_prefix("dcforge="));
+    let program = program.and_then(|p| p.strip_prefix('\'')?.strip_suffix('\''));
+    let program = program.unwrap_or_default().replace("'\\''", "'");
+    let is_there = std::path::Path::new(&program).is_file();
+    (!is_there).then(|| format!("'{path}' starts '{program}', which does not exist."))
+}
+
 /// Whether the user's settings for the tool have our changes, for the hooks of teams.
 pub fn has_settings(tool: &str) -> bool {
     let file = Tool::new(tool, None).ok().and_then(|tool| tool.file());

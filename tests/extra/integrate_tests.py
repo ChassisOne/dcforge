@@ -4,6 +4,7 @@ import json
 import os
 import shlex
 import shutil
+import sys
 
 from bridge_tests import claude_env, claude_line, did_not_run
 from task_tests import in_terminal, on_host
@@ -322,3 +323,128 @@ def test_integrate_shared(t):
         integrate(t, tool, "--shared", "--remove", **fake).ok()
     assert "claude" not in on_host(t.ws, t, "status", "--porcelain", "-uall") + str(os.listdir(t.env["CLAUDE_CONFIG_DIR"]))
     assert not os.path.exists(f"{t.ws}/.codex/hooks.json")
+
+
+def doctor(t, **env):
+    """The checks by name, after comparing both kinds of output."""
+    env = {"GIT_CONFIG_GLOBAL": "/dev/null", **env}  # Whether the user signs commits.
+    result = t.sh(t.options.ours, "doctor", "--json", "--workspace-folder", t.ws, "--docker-path", env.pop("docker", t.options.docker_path), env=env)
+    checks = {c["check"]: c for c in result.json["checks"]}
+    assert result.code == int(any(c["status"] == "error" for c in checks.values())), vars(result)
+    for check in checks.values():
+        assert (check["status"] in ["warning", "error"]) == bool(check["fix"]), check
+    return checks
+
+
+def allow_channel(t):
+    """What the user adds to the settings of Codex."""
+    roots = json.dumps([t.env["DCFORGE_RUN_DIR"]])
+    t.write({f"{t.env['CODEX_HOME']}/config.toml": f"[sandbox_workspace_write]\nwritable_roots = {roots}\nnetwork_access = true\n"})
+
+
+def test_doctor_everything_fine(t):
+    repository(t)
+    t.image()
+    user_settings(t, "{}")
+    env = fake_codex(t)
+    allow_channel(t)
+    checks = doctor(t, **env)
+    assert {n: c["status"] for n, c in checks.items() if n not in ["docker", "compose", "workspace-shared", "helper-image"]} == {
+        "enabled": "skipped", "approved": "warning", "claude": "skipped", "codex": "skipped", "sandbox": "skipped", "channel": "skipped", "git": "ok"}, checks
+    for tool in ["claude", "codex"]:
+        integrate(t, tool, "--docker-path", t.options.docker_path, **env).ok()
+    assert "has not been created" in doctor(t, **env)["channel"]["message"]
+    in_terminal(t, "task up").ok()
+    checks = doctor(t, **env)
+    bad = [c for c in checks.values() if c["status"] not in ["ok", "skipped"] and c["check"] != "compose"]
+    assert not bad and checks["channel"]["status"] == "ok" and " ms" in checks["channel"]["message"], checks
+    result = t.sh(t.options.ours, "doctor", cwd=t.ws, env=env)
+    assert "channel" in result.out and "{" not in result.out, result.out
+    # It does not start anything.
+    t.cli("task pause").ok()
+    assert doctor(t, **env)["channel"]["status"] == "skipped"
+    assert t.inspect(t.containers()[0]["Id"])["State"]["Status"] == "exited"
+
+
+def test_doctor_docker(t):
+    repository(t)
+    t.image()
+    checks = doctor(t, docker="/nowhere/docker")
+    assert checks["docker"]["status"] == "error" and checks["channel"]["status"] == "skipped", checks
+    # Old, or without Docker Compose, which only matters for configurations that use it.
+    script = """#!/bin/sh
+case "$*" in
+*compose*) [ -z "$COMPOSE" ] && exit 1; echo "$COMPOSE" ;;
+version*) echo 27.0.0 ;;
+"image inspect"*) exit 1 ;;
+"context inspect"*) echo "colima unix:///nowhere/.colima/default/docker.sock" ;;
+esac
+"""
+    t.write({f"{t.folder}/bin/docker": script})
+    os.chmod(f"{t.folder}/bin/docker", 0o755)
+    env = {"docker": f"{t.folder}/bin/docker", "PATH": f"{t.folder}/bin:/usr/bin:/bin"}
+    checks = doctor(t, **env)
+    assert [checks[n]["status"] for n in ["docker", "compose", "helper-image"]] == ["ok", "warning", "warning"], checks
+    t.compose()
+    for version, status in [("2.24.3", "error"), ("", "error"), ("2.24.4", "ok")]:
+        assert doctor(t, COMPOSE=version, **env)["compose"]["status"] == status, version
+    if sys.platform == "darwin":
+        t.write({f"{t.folder}/vm/.colima/default/colima.yaml": "mounts:\n  - location: /elsewhere\n"})
+        t.write({f"{t.folder}/bin/docker": script.replace("/nowhere", f"{t.folder}/vm")})
+        checks = doctor(t, DOCKER_HOST=f"unix://{t.folder}/vm/.colima/default/docker.sock", **env)
+        assert checks["workspace-shared"]["status"] == "error", checks
+
+
+def test_doctor_settings(t):
+    main = repository(t)
+    t.image()
+    path = user_settings(t, "{}")
+    env = fake_codex(t)
+    for tool in ["claude", "codex"]:
+        integrate(t, tool, **env).ok()
+    assert "writable_roots" in doctor(t, **env)["sandbox"]["message"]
+    allow_channel(t)
+    checks = doctor(t, **env)
+    assert [checks[n]["status"] for n in ["enabled", "claude", "codex", "sandbox"]] == ["ok"] * 4, checks
+    assert checks["approved"]["status"] == "warning" and "not approved" in checks["approved"]["message"], checks
+
+    def expect(name, status, text, **more):
+        check = doctor(t, **{**env, **more})[name]
+        assert check["status"] == status and text in check["message"] + check["fix"], check
+
+    in_terminal(t, "task up").ok()
+    t.image(initializeCommand="true")
+    expect("approved", "warning", "devcontainer.json")
+    on_host(t.ws, t, "config", "--unset", "dcforge.tasks")
+    expect("enabled", "error", "dcforge integrate")
+    on_host(t.ws, t, "config", "dcforge.tasks", "true")
+    with open(path) as f:
+        text = f.read()
+    changed = json.loads(text)
+    t.write({path: {**changed, "sandbox": {"enabled": True}}})
+    expect("sandbox", "error", "dcforge integrate claude")
+    del changed["hooks"]["SessionStart"]
+    t.write({path: changed})
+    expect("claude", "error", "hooks.SessionStart")
+    t.write({path: "{"})
+    expect("claude", "error", "settings.json")
+    t.write({path: text})
+    bridge = f"{t.env['DCFORGE_CONFIG_DIR']}/claude-bridge"
+    with open(bridge) as f:
+        script = f.read()
+    t.write({bridge: script.replace("dcforge='", "dcforge='/gone")})
+    expect("claude", "error", "dcforge integrate claude")
+    os.remove(bridge)
+    expect("claude", "error", "claude-bridge")
+    t.write({f"{t.env['CODEX_HOME']}/config.toml": 'sandbox_mode = "read-only"\n'})
+    expect("sandbox", "warning", "read-only")
+    fake_codex(t, "untrusted")
+    expect("codex", "error", "/hooks")
+    os.remove(f"{t.env['CODEX_HOME']}/hooks.json")
+    expect("codex", "error", "dcforge integrate codex")
+    on_host(t.ws, t, "config", "commit.gpgSign", "true")
+    expect("git", "warning", "sign")
+    on_host(t.ws, t, "config", "commit.gpgSign", "false")
+    expect("git", "ok", "")
+    t.ws = main
+    expect("git", "warning", "worktree")

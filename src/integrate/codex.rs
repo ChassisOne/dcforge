@@ -1,6 +1,7 @@
 //! `dcforge integrate codex`: the hooks of the user for Codex, and those of a team.
 
 use super::edit::{self, Change};
+use super::Trust;
 use crate::bridge::protocol::quote;
 use crate::error::Result;
 use serde_json::{json, Value};
@@ -93,14 +94,26 @@ impl Codex {
         answer?.ok()
     }
 
+    pub fn trust(&self, cwd: &str) -> Trust {
+        match self.is_trusted(cwd) {
+            Some(true) => Trust::Yes,
+            Some(false) => Trust::No(TRUST.to_owned()),
+            None => Trust::Unknown(format!("It is not known whether Codex trusts the hooks, because '{} app-server' does not say it. {TRUST}", self.program)),
+        }
+    }
+
     /// What only the user can do.
     pub fn next_steps(&self, cwd: &str) -> Vec<String> {
+        let trust = match self.trust(cwd) {
+            Trust::Yes => None,
+            Trust::No(step) | Trust::Unknown(step) => Some(step),
+        };
+        trust.into_iter().chain(self.sandbox_steps()).collect()
+    }
+
+    /// What keeps commands in the sandbox from reaching the environment.
+    pub fn sandbox_steps(&self) -> Vec<String> {
         let mut steps = Vec::new();
-        match self.is_trusted(cwd) {
-            Some(true) => {}
-            Some(false) => steps.push(TRUST.to_owned()),
-            None => steps.push(format!("It is not known whether Codex trusts the hooks, because '{} app-server' does not say it. {TRUST}", self.program)),
-        }
         let file = format!("{}/config.toml", self.folder);
         let text = std::fs::read_to_string(&file).unwrap_or_default();
         let has = |name: &str, value: &str| {
@@ -111,7 +124,17 @@ impl Codex {
                     n.trim() == name && v.trim().trim_matches('"') == value
                 })
         };
-        if has("exclude_slash_tmp", "true") || !self.run_dir.starts_with("/tmp/") {
+        // Only 'writable_roots' has paths in quotes that are the folder itself.
+        let is_added = text
+            .lines()
+            .map(|line| line.split('#').next().unwrap_or_default())
+            .any(|line| {
+                ['"', '\'']
+                    .iter()
+                    .any(|q| line.contains(&format!("{q}{}{q}", self.run_dir)))
+            });
+        let is_in_tmp = self.run_dir.starts_with("/tmp/") && !has("exclude_slash_tmp", "true");
+        if !is_in_tmp && !is_added {
             steps.push(format!("Add '{}' to 'writable_roots' in the section 'sandbox_workspace_write' of '{file}'. Else the sandbox of Codex blocks the task environment.", self.run_dir));
         }
         if has("sandbox_mode", "read-only") {
@@ -242,6 +265,8 @@ mod tests {
             steps("[sandbox_workspace_write]\n# exclude_slash_tmp = true\n"),
             ""
         );
+        let added = "exclude_slash_tmp = true\nwritable_roots = [\n  \"/tmp/dcforge-7\", # x\n]\n";
+        assert!(steps(added).is_empty());
         let step = steps("[sandbox_workspace_write]\nexclude_slash_tmp = true\n");
         assert!(
             step.contains("writable_roots") && step.contains("/tmp/dcforge-7"),

@@ -13,14 +13,18 @@ pub mod protocol;
 mod session;
 pub mod settings;
 
+use crate::docker::Docker;
 use crate::error::{Error, Result};
 use crate::integrate::repos::Repo;
 use crate::options::Args;
-use crate::paths;
+use crate::task::start::is_running;
+use crate::{paths, worktree};
 use protocol::Request;
 use std::fs::File;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
 /// The exit code if dcforge could not run the command.
 pub const UNREACHABLE: u8 = 125;
@@ -75,6 +79,64 @@ pub fn run_codex_hook(is_shared: bool) -> ExitCode {
 /// Why the environment of the folder needs the user, who has to approve its configuration.
 pub fn approval_hint(folder: &str, repo: &Repo) -> Option<String> {
     session::hint(folder, repo)
+}
+
+/// The Docker that the environments of the repository use.
+pub fn docker(repo: &Repo) -> Docker {
+    daemon::docker(repo, None)
+}
+
+/// The folder with the configuration for commands in a folder.
+pub fn configured_folder(folder: &str) -> String {
+    let root = worktree::repository(folder).map(|(root, _)| root);
+    daemon::configured_folder(folder, root.as_deref().unwrap_or(folder))
+}
+
+/// How commands get to an environment.
+pub enum Channel {
+    NotCreated,
+    NotRunning,
+    /// How long a command took that does nothing.
+    Works(Duration),
+}
+
+/// Does not start the environment.
+pub fn check_channel(folder: &str, repo: &Repo) -> Result<Channel> {
+    let base = daemon::configured_folder(folder, &repo.root);
+    let Some((_, container)) = daemon::find_container(&base, repo)? else {
+        return Ok(Channel::NotCreated);
+    };
+    if !is_running(&container) {
+        return Ok(Channel::NotRunning);
+    }
+    let request = Request {
+        version: client::VERSION.into(),
+        cwd: folder.to_owned(),
+        command: "true".into(),
+        tty: false,
+        agent: false,
+    };
+    without_input();
+    // The first one also prepares the others.
+    client::run(&request)?;
+    let started = Instant::now();
+    let finished = client::run(&request)?;
+    if finished.code != 0 {
+        let text = format!(
+            "A command that does nothing ended with the exit code {}.",
+            finished.code
+        );
+        return Err(Error::described(text));
+    }
+    Ok(Channel::Works(started.elapsed()))
+}
+
+/// Commands that we start get no input.
+fn without_input() {
+    if let Ok(null) = File::open("/dev/null") {
+        // SAFETY: Both are open.
+        unsafe { libc::dup2(null.as_raw_fd(), libc::STDIN_FILENO) };
+    }
 }
 
 /// `dcforge daemon`.

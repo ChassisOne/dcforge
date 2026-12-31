@@ -715,6 +715,16 @@ const COMMANDS: &[CommandInfo] = &[
         about: "Show what is missing for Claude Code and Codex in Orca, or set it up for a team",
     },
     CommandInfo {
+        name: "doctor",
+        flags: &[&[
+            ("workspace-folder", Text, "The folder to check. By default the current folder."),
+            ("docker-path", Text, "Docker CLI path. By default the one that the repository was integrated with."),
+            ("json", Bool(false), "Print JSON instead of text."),
+        ]],
+        positionals: NO_POSITIONALS,
+        about: "Look for what keeps task environments from working, without changing anything",
+    },
+    CommandInfo {
         name: "daemon",
         flags: &[],
         positionals: NO_POSITIONALS,

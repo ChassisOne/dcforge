@@ -14,6 +14,7 @@ mod container;
 mod control_manifest;
 mod docker;
 mod dockerfile;
+mod doctor;
 mod error;
 mod exec;
 mod feature_commands;

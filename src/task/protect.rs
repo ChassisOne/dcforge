@@ -75,9 +75,13 @@ fn changed(info: &std::fs::Metadata) -> i64 {
     info.ctime() * 1_000_000_000 + info.ctime_nsec()
 }
 
+pub fn has_helper(docker: &Docker) -> bool {
+    docker.capture(&["image", "inspect", HELPER_IMAGE]).is_ok()
+}
+
 /// Pulls the helper image if it is not there, so that `restore` is fast and works offline.
 pub fn prepare_helper(docker: &Docker) -> Result<()> {
-    if docker.capture(&["image", "inspect", HELPER_IMAGE]).is_err() {
+    if !has_helper(docker) {
         let text = "Pulling a small image that protects the files of Git.";
         docker.log.write(text, Level::Info);
         docker.capture(&["pull", "-q", HELPER_IMAGE])?;

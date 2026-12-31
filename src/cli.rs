@@ -5,7 +5,6 @@ use crate::collection::Kind;
 use crate::config::{Config, Location, WorkspaceConfig};
 use crate::docker::Docker;
 use crate::error::{Error, Result};
-use crate::integrate;
 use crate::js::{stringify, Obj};
 use crate::log::{Level, Log};
 use crate::options::{self, Args};
@@ -13,6 +12,7 @@ use crate::{
     bridge, build, collection, completion, exec, feature_commands, feature_test, hint, oci, paths,
     port_forward, process,
 };
+use crate::{doctor, integrate};
 use crate::{read_configuration, stop, task, templates, up, user_commands};
 use crate::{NAME, UPSTREAM_VERSION};
 use serde_json::{json, Value};
@@ -671,6 +671,7 @@ pub fn main(args: Vec<String>) -> ExitCode {
         "down" => Ok(run_stop(&args, true)),
         "daemon" => Ok(bridge::run_daemon()),
         "bridge exec" => Ok(bridge::run_exec(&args, positionals)),
+        "doctor" => Ok(doctor::run(&args)),
         "bridge claude" => Ok(bridge::run_claude(&positionals[0])),
         "hook claude" => Ok(bridge::run_claude_hook(
             &positionals[0],
