@@ -162,11 +162,11 @@ fn create_again(path: &std::path::Path) -> std::io::Result<()> {
 }
 
 /// What the files were when all of them were protected, and since when the container runs.
-type State = (Option<String>, Vec<Option<(u64, i64)>>);
+pub type State = (Option<String>, Vec<Option<(u64, i64)>>);
 
 /// Protects the files of a running container again if they changed since the last time.
-/// `last` is the state from then, and is updated if that worked.
-pub fn check(docker: &Docker, container: &Value, last: &mut Option<State>) {
+/// `last` is the state from then, and is updated if that worked. Else returns a warning.
+pub fn check(docker: &Docker, container: &Value, last: &mut Option<State>) -> Option<String> {
     let files = guarded(&container["Mounts"]);
     let now = fingerprint(&files);
     let started = container["State"]["StartedAt"].as_str().map(str::to_owned);
@@ -201,38 +201,40 @@ pub fn check(docker: &Docker, container: &Value, last: &mut Option<State>) {
             failed.retain(|f| is_after(f, since + 1));
         }
         if !failed.is_empty() {
-            warn(docker, &failed);
-            return;
+            return Some(warning(&failed));
         }
     }
     *last = Some((started, now));
+    None
 }
 
 /// The container only gets its mounts back when it starts, which would end what runs in it.
-fn warn(docker: &Docker, files: &[Guarded]) {
+fn warning(files: &[Guarded]) -> String {
     let mut files: Vec<_> = files.iter().map(|f| f.source.as_str()).collect();
     files.sort_unstable();
     files.dedup();
-    let text = format!(
+    format!(
         "Git on this computer replaced {} after the environment started, so it is not read-only in the container anymore. 'dcforge task pause' and then 'dcforge task resume' protect it again.",
         files.join(", ")
-    );
-    docker.log.write(&text, Level::Warning);
+    )
 }
 
 /// `check` for a command, with the state in a file.
 pub fn check_task(docker: &Docker, task: &str, container: &Value) -> Result<()> {
-    let folder = format!("{}/locks", bridge::run_dir()?);
+    // Not where sandboxes can write, who could then claim that all is protected.
+    let folder = format!("{}/guard", bridge::config_dir()?);
     std::fs::create_dir_all(&folder)?;
     let mut options = std::fs::OpenOptions::new();
     let options = options.create(true).truncate(false).read(true).write(true);
-    let mut file = options.open(format!("{folder}/{task}.guard"))?;
+    let mut file = options.open(format!("{folder}/{task}.json"))?;
     // SAFETY: The file is open. If it fails, two commands do the same.
     unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
     let mut text = String::new();
     file.read_to_string(&mut text)?;
     let mut last = parse_state(&text);
-    check(docker, container, &mut last);
+    if let Some(warning) = check(docker, container, &mut last) {
+        docker.log.write(&warning, Level::Warning);
+    }
     if let Some((started, files)) = last {
         file.rewind()?;
         file.set_len(0)?;

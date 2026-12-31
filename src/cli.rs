@@ -9,7 +9,7 @@ use crate::js::{stringify, Obj};
 use crate::log::{Level, Log};
 use crate::options::{self, Args};
 use crate::{
-    build, collection, completion, exec, feature_commands, feature_test, hint, oci, paths,
+    bridge, build, collection, completion, exec, feature_commands, feature_test, hint, oci, paths,
     port_forward, process,
 };
 use crate::{read_configuration, stop, task, templates, up, user_commands};
@@ -667,6 +667,8 @@ pub fn main(args: Vec<String>) -> ExitCode {
         "shell" => run_shell(&args, positionals),
         "stop" => Ok(run_stop(&args, false)),
         "down" => Ok(run_stop(&args, true)),
+        "daemon" => Ok(bridge::run_daemon()),
+        "bridge exec" => Ok(bridge::run_exec(&args, positionals)),
         "completion" => match completion::script(&positionals[0]) {
             Some(script) => {
                 print!("{script}");

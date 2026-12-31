@@ -7,6 +7,7 @@ pub mod git_view;
 pub mod names;
 pub mod ports;
 pub mod protect;
+pub mod start;
 pub mod state;
 pub mod volumes;
 pub mod workspace;
@@ -208,25 +209,28 @@ pub struct TaskLock {
 impl TaskLock {
     /// For the ID of a task.
     pub fn new(id: &str) -> Result<Self> {
-        let path = lock_file(id)?;
-        let mut options = std::fs::OpenOptions::new();
-        let options = options.create(true).truncate(false).write(true);
-        let file = options.open(&path).map_err(|e| Error::open(&e, &path))?;
+        let lock = Self::open(id, libc::LOCK_EX)?;
+        lock.ok_or_else(|| Error::new("The lock of the task is in use."))
+    }
+
+    /// `None` if another process has it.
+    pub fn try_new(id: &str) -> Result<Option<Self>> {
+        Self::open(id, libc::LOCK_EX | libc::LOCK_NB)
+    }
+
+    fn open(id: &str, operation: i32) -> Result<Option<Self>> {
+        let file = bridge::run_file(Some("locks"), &format!("{id}.lock"))?;
         // SAFETY: The file is open.
-        while unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        while unsafe { libc::flock(file.as_raw_fd(), operation) } != 0 {
             let e = std::io::Error::last_os_error();
-            if e.kind() != std::io::ErrorKind::Interrupted {
-                return Err(Error::open(&e, &path));
+            match e.kind() {
+                std::io::ErrorKind::Interrupted => {}
+                std::io::ErrorKind::WouldBlock => return Ok(None),
+                _ => return Err(e.into()),
             }
         }
-        Ok(TaskLock { _file: file })
+        Ok(Some(TaskLock { _file: file }))
     }
-}
-
-fn lock_file(id: &str) -> Result<String> {
-    let folder = format!("{}/locks", bridge::run_dir()?);
-    std::fs::create_dir_all(&folder)?;
-    Ok(format!("{folder}/{id}.lock"))
 }
 
 #[cfg(test)]
@@ -365,6 +369,7 @@ mod tests {
         let released = AtomicBool::new(false);
         let lock = task.lock().unwrap();
         std::thread::scope(|scope| {
+            assert!(TaskLock::try_new(&task.id).unwrap().is_none());
             let waiting = scope.spawn(|| {
                 let _lock = task.lock().unwrap();
                 released.load(Ordering::SeqCst)
@@ -375,6 +380,7 @@ mod tests {
             drop(lock);
             assert!(waiting.join().unwrap());
         });
-        std::fs::remove_file(lock_file(&task.id).unwrap()).unwrap();
+        let folder = bridge::run_dir().unwrap();
+        std::fs::remove_file(format!("{folder}/locks/{}.lock", task.id)).unwrap();
     }
 }

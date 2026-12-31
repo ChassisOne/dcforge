@@ -1,10 +1,10 @@
 //! `devcontainer exec`.
 
 use crate::cli::Found;
-use crate::container::{self, Container};
+use crate::container::{self, Container, Target};
 use crate::docker::Docker;
 use crate::error::{Error, Result};
-use crate::js::get_str;
+use crate::js::{get_str, Obj};
 use crate::metadata::{self, Metadata};
 use crate::process::{stdin_is_terminal, Print};
 use crate::subst::Context;
@@ -12,13 +12,19 @@ use std::io::IsTerminal;
 use std::os::unix::process::ExitStatusExt;
 use std::sync::atomic::{AtomicI32, Ordering};
 
-/// Runs the command, or the user's shell, and returns its exit code.
-pub fn exec(
+/// How to run commands in a container.
+pub struct Prepared<'a> {
+    pub target: Target<'a>,
+    pub env: Obj,
+    pub login_shell: String,
+}
+
+/// Finds out as whom and with which environment commands run.
+pub fn prepare<'a>(
     found: Found,
-    options: &container::Options,
-    docker: &Docker,
-    command: &[String],
-) -> Result<u8> {
+    options: &'a container::Options,
+    docker: &'a Docker,
+) -> Result<Prepared<'a>> {
     let Found {
         config,
         workspace,
@@ -40,10 +46,27 @@ pub fn exec(
         ..config.context
     };
     let env = container.remote_env(&context.apply_obj(&merged)?)?;
-    let target = container.target.clone();
-    let shell = [std::mem::take(&mut container.login_shell)];
+    Ok(Prepared {
+        target: container.target.clone(),
+        login_shell: std::mem::take(&mut container.login_shell),
+        env,
+    })
+}
+
+/// Runs the command, or the user's shell, and returns its exit code.
+pub fn exec(
+    found: Found,
+    options: &container::Options,
+    docker: &Docker,
+    command: &[String],
+) -> Result<u8> {
+    let Prepared {
+        target,
+        env,
+        login_shell,
+    } = prepare(found, options, docker)?;
+    let shell = [login_shell];
     let command = if command.is_empty() { &shell } else { command };
-    drop(container); // Ends its shells.
 
     if docker.log.is_json() {
         return match target.run(&env, command, &docker.log, Print::Continuous) {

@@ -441,7 +441,7 @@ impl Protection {
 
 /// The last value in one of Git's configuration files, without those that it includes. The names
 /// are lowercase.
-fn config_value(text: &str, section: &str, name: &str) -> Option<String> {
+pub(crate) fn config_value(text: &str, section: &str, name: &str) -> Option<String> {
     let mut is_section = false;
     let mut found = None;
     for line in text.lines() {

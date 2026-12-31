@@ -9,6 +9,7 @@ Tests are functions called test_* in the modules next to this one. They get a `C
 
 import argparse
 import concurrent.futures
+import contextlib
 import glob
 import hashlib
 import importlib
@@ -119,7 +120,15 @@ class Case:
         pattern = re.compile(re.escape(self.folder) + r"(?![\w-])")
         return [c for c in found if pattern.search(json.dumps([c["Config"]["Labels"], c.get("Mounts")]))]
 
+    def stop_daemon(self):
+        """It then ends when no command runs anymore."""
+        with contextlib.suppress(OSError):  # There is none.
+            requests = os.open(os.path.join(self.env["DCFORGE_RUN_DIR"], "requests"), os.O_WRONLY | os.O_NONBLOCK)
+            os.write(requests, b"stop\n")
+            os.close(requests)
+
     def clean(self):
+        self.stop_daemon()
         containers = self.containers()
         projects = {(c["Config"]["Labels"] or {}).get("com.docker.compose.project") for c in containers}
         if containers:  # At once, as Podman does not remove those that others depend on.

@@ -1,7 +1,104 @@
 //! Runs the commands of coding agents in the environments of tasks.
+//!
+//! A daemon on the host keeps `docker exec` processes ready. Its clients only need to write in one
+//! folder, so they work in the sandboxes of agents.
+
+mod client;
+mod daemon;
+mod pool;
+mod protocol;
 
 use crate::error::{Error, Result};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use crate::options::Args;
+use crate::paths;
+use protocol::Request;
+use std::fs::File;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::process::ExitCode;
+
+/// The exit code if dcforge could not run the command.
+pub const UNREACHABLE: u8 = 125;
+/// The exit code if the repository does not use task environments.
+pub const NOT_ENABLED: u8 = 126;
+
+/// `dcforge bridge exec`. The text is for a shell.
+pub fn run_exec(args: &Args, command: &[String]) -> ExitCode {
+    let request = Request {
+        version: client::VERSION.into(),
+        cwd: paths::cwd(),
+        command: command.join(" "),
+        tty: client::has_terminal(),
+    };
+    match client::run(&request) {
+        Ok(finished) => {
+            if let (Some(file), Some(cwd)) = (args.path("cwd-file"), finished.cwd) {
+                if let Err(e) = std::fs::write(&file, cwd) {
+                    eprintln!("dcforge: {}", Error::open(&e, &file));
+                }
+            }
+            finished.code.into()
+        }
+        Err(e) => {
+            eprintln!("dcforge: {e}");
+            UNREACHABLE.into()
+        }
+    }
+}
+
+/// `dcforge daemon`.
+pub fn run_daemon() -> ExitCode {
+    daemon::serve()
+}
+
+/// Whether a sandbox can be the reason.
+fn is_sandbox_error(e: &std::io::Error) -> bool {
+    let codes = [libc::EPERM, libc::EROFS, libc::EACCES];
+    e.raw_os_error().is_some_and(|code| codes.contains(&code))
+}
+
+/// The folder for what decides which commands run and where. Sandboxes of agents can't write to it.
+pub fn config_dir() -> Result<String> {
+    let given = |name| {
+        std::env::var(name)
+            .ok()
+            .filter(|p: &String| p.starts_with('/'))
+    };
+    let folder = given("DCFORGE_CONFIG_DIR");
+    let folder = folder.or_else(|| Some(format!("{}/.config/dcforge", given("HOME")?)));
+    let error = || Error::described("HOME is not set, so there is no folder for the settings.");
+    let folder = folder.ok_or_else(error)?;
+    std::fs::create_dir_all(&folder).map_err(|e| Error::open(&e, &folder))?;
+    Ok(folder)
+}
+
+/// Opens a file of `run_dir`, which is created if necessary. A sandbox could leave links there, and
+/// these are not followed.
+pub fn run_file(folder: Option<&str>, name: &str) -> Result<File> {
+    let mut path = run_dir()?;
+    if let Some(folder) = folder {
+        path = format!("{path}/{folder}");
+        own_folder(&path)?;
+    }
+    path = format!("{path}/{name}");
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).truncate(false).read(true).write(true);
+    options
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let mut opened = options.open(&path);
+    let is_link = std::fs::symlink_metadata(&path).is_ok_and(|i| i.file_type().is_symlink());
+    if opened.is_err() && is_link {
+        std::fs::remove_file(&path)?;
+        opened = options.open(&path);
+    }
+    let file = opened.map_err(|e| Error::open(&e, &path))?;
+    if !file.metadata()?.is_file() {
+        return Err(Error::described(format!(
+            "'{path}' is not a file. Remove it."
+        )));
+    }
+    Ok(file)
+}
 
 /// The folder for what is only needed while something runs. Sandboxes of agents can write to it, so
 /// nothing in it decides what is allowed. Not in `TMPDIR`, which sandboxes change.

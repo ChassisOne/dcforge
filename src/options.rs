@@ -36,7 +36,7 @@ type Flag = (&'static str, Kind, &'static str);
 
 const HELP: Flag = ("help", Bool(false), "Show help");
 const VERSION: Flag = ("version", Bool(false), "Show version number");
-/// Marks options that are not in the help.
+/// Marks commands and options that are not in the help.
 const HIDDEN: &str = "";
 
 const GLOBAL_FLAGS: &[Flag] = &[
@@ -666,6 +666,19 @@ const COMMANDS: &[CommandInfo] = &[
         positionals: NO_POSITIONALS,
         about: "Show where the ports of the task are on this computer",
     },
+    // For the programs that dcforge starts, or that agents start for it.
+    CommandInfo {
+        name: "daemon",
+        flags: &[],
+        positionals: NO_POSITIONALS,
+        about: HIDDEN,
+    },
+    CommandInfo {
+        name: "bridge exec",
+        flags: &[&[("cwd-file", Text, "File for the folder at the end.")]],
+        positionals: ("<cmd> [args..]", 1, usize::MAX),
+        about: HIDDEN,
+    },
     CommandInfo {
         name: "completion",
         flags: &[],
@@ -722,9 +735,9 @@ fn help_arg(arg: Arg, kind: Option<Kind>) -> Arg {
     }
 }
 
-/// All commands with what they do.
+/// All commands with what they do, but not the hidden ones.
 pub fn commands() -> impl Iterator<Item = &'static CommandInfo> {
-    COMMANDS.iter()
+    COMMANDS.iter().filter(|c| c.about != HIDDEN)
 }
 
 impl CommandInfo {
@@ -764,7 +777,7 @@ impl CommandInfo {
 
 /// The help for the whole program, or for the commands starting with a prefix.
 pub fn help(prefix: &str) -> String {
-    let commands = COMMANDS.iter().filter(|c| c.name.starts_with(prefix));
+    let commands = commands().filter(|c| c.name.starts_with(prefix));
     Command::new(hint::program())
         .disable_help_flag(true)
         .disable_help_subcommand(true)
@@ -820,12 +833,16 @@ fn similar(unknown: &str, command: Option<&str>) -> Option<String> {
         return closest.map(|c| format!("--{c}"));
     }
     let group = command.map(|c| format!("{c} ")).unwrap_or_default();
-    let names = COMMANDS.iter().filter_map(|c| c.name.strip_prefix(&group));
+    let names = commands().filter_map(|c| c.name.strip_prefix(&group));
     hint::closest(&name, names.chain(GROUPS)).map(|c| format!("{group}{c}"))
 }
 
 /// The groups of commands.
 pub const GROUPS: [&str; 3] = ["features", "templates", "task"];
+
+fn is_group(name: &str) -> bool {
+    GROUPS.contains(&name) || name == "bridge"
+}
 
 /// Parses like yargs, which upstream uses. The values are validated by clap later.
 pub fn parse(args: Vec<String>) -> Result<Invocation, String> {
@@ -837,7 +854,10 @@ pub fn parse(args: Vec<String>) -> Result<Invocation, String> {
     let mut args = args.into_iter().peekable();
     while let Some(arg) = args.next() {
         let command = result.command.as_deref();
-        let is_exec = matches!(command, Some("exec" | "shell" | "task exec" | "task shell"));
+        let is_exec = matches!(
+            command,
+            Some("exec" | "shell" | "task exec" | "task shell" | "bridge exec")
+        );
         if arg == "--" {
             result.rest.extend(args);
             break;
@@ -850,13 +870,13 @@ pub fn parse(args: Vec<String>) -> Result<Invocation, String> {
             }
             let name = match command {
                 None => arg.clone(),
-                Some(group) if GROUPS.contains(&group) => format!("{group} {arg}"),
+                Some(group) if is_group(group) => format!("{group} {arg}"),
                 Some(_) => {
                     result.rest.push(arg);
                     continue;
                 }
             };
-            if !is_supported(&name) && !GROUPS.contains(&&*name) {
+            if !is_supported(&name) && !is_group(&name) {
                 unknown.push(arg);
                 continue;
             }
@@ -1329,6 +1349,28 @@ mod tests {
         assert!(try_args("task exec").is_err());
         assert_eq!(parse_line("task"), Ok(invocation("task", &[], &[])));
         assert!(parse_line("task ip").unwrap_err().contains("Unknown"));
+    }
+
+    #[test]
+    fn commands_are_hidden() {
+        for name in ["daemon", "bridge exec"] {
+            assert!(find_command(name).is_some(), "{name}");
+        }
+        let shown = [
+            help(""),
+            help("bridge"),
+            crate::completion::script("bash").unwrap(),
+            crate::completion::script("fish").unwrap(),
+        ];
+        for text in shown {
+            for name in ["daemon", "bridge", "hook"] {
+                assert!(!text.contains(name), "{name}: {text}");
+            }
+        }
+        let error = parse(vec!["daemo".into()]).unwrap_err();
+        assert!(!error.contains("daemon"), "{error}");
+        let expected = invocation("bridge exec", &[], &["ls", "--help"]);
+        assert_eq!(parse_line("bridge exec ls --help").unwrap(), expected);
     }
 
     #[test]
