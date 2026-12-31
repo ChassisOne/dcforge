@@ -27,7 +27,7 @@ The daemon never runs anything of a request on the host, does not read configura
 
 **What decides something is in `~/.config/dcforge`,** where sandboxes can't write: which repositories are integrated, which configurations are approved, and the sessions of `task run`. In `/tmp/dcforge-<uid>` are only pipes, logs and what sessions are open. A sandbox can change these, but must not get more rights with that.
 
-`task/git_view.rs` and `task/protect.rs` keep the container from changing what Git runs on the host.
+`task/git_view.rs` and `task/protect.rs` keep mistakes in the container from changing what Git runs on the host. They don't stop an attack, see the [guide](guide.md#git).
 
 ## Modules
 

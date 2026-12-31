@@ -238,7 +238,7 @@ They keep their name, are created if they don't exist, have no label, and are ne
 
 ### Git
 
-The container can use the repository of the worktree. So that nothing in it changes what Git runs on the host, these parts are read-only:
+The container can use the repository of the worktree. So that mistakes and ordinary scripts in it don't change what Git runs on the host, these parts are read-only:
 
 - `hooks`, `config` and `config.worktree`;
 - the file `.git` of the worktree, and `commondir` and `gitdir` in its folder in `.git/worktrees`;
@@ -251,7 +251,8 @@ An empty `hooks`, `worktrees` or `logs` is created in `.git` if it is missing. I
 - `git branch -m`, `-u` and `--track`, `git config` and `git remote` fail in the container, because the configuration is read-only. So do `git submodule init`, `update` and `sync`, `git gc`, and `git worktree add`, `move` and `prune`. Run them on the host. Automatic garbage collection is off in the container, with the `GIT_CONFIG_*` environment variables.
 - husky can't set `core.hooksPath` in the container, so `npm install` there does not install its hooks, and commits run none. Run `npx husky` on the host, in each worktree.
 - Commits in the container are not signed, as your key is on the host. To sign them later, use for example `git rebase --force-rebase <base>` there.
-- With Docker Compose, only the dev container has these mounts, not other services that mount the repository.
+- With Docker Compose, only the dev container has these mounts, not other services. If they mount the workspace too, they have none of this protection and can directly change the Git configuration that the host uses for the repository.
+- Credentials in the address of a remote (`https://user:token@…`) can be read in the container. Use a credential helper or SSH on the host instead.
 - Branches of other tasks, `packed-refs` and objects are shared and writable. The container can also leave files like `config.lock` behind, which Git on the host then complains about.
 
 **Use linked worktrees for tasks.** There the protection of `config` and `hooks` does not depend on what Git on the host does. Some single files are different: `config`, `HEAD` and `index` of a main checkout or submodule, and the file `.git` of a worktree. Git replaces such a file instead of changing it, and the read-only mount goes away with the old one. dcforge notices that and mounts it again while the container runs. That takes about 0.4 seconds on Linux and 1.7 seconds on macOS, after a check at each command, and once a second while a session of an agent is open. Until then the container can write to the file.
@@ -260,7 +261,9 @@ For that, dcforge starts a container for a moment, from an image of Debian with 
 
 - On Linux, files that root creates in the container belong to root on the host too. Git on the host then can't change them. `task up` warns about that: set `remoteUser` to another user. Git older than 2.38 in the container also refuses the worktree as root.
 
-This protects from mistakes, not from an attack. The container can write new files in the `.git` of a main checkout, for example `.git/commondir`, which dcforge warns about, and new repositories in the worktree, and Git on the host reads their configuration, which can name programs to run. The same is true for everything in the worktree that you run on the host, such as package scripts and hooks that are part of the project. Review the work of an agent that you don't trust before you use Git or anything else in its folder.
+**This protects from mistakes, not from an attack.** A program in the container that is made to attack dcforge can use symbolic links in the Git folder to make ordinary Git commands on the host, such as `git commit` or `git add`, overwrite files outside of the repository. That way it can run commands on the host. This is so in linked worktrees and in the main checkout. A later version will close this gap, and those of other Compose services and of credentials in remotes, with a new way to use Git in the container.
+
+The container can also write new files in the `.git` of a main checkout, for example `.git/commondir`, which dcforge warns about, and new repositories in the worktree, and Git on the host reads their configuration, which can name programs to run. The same is true for everything in the worktree that you run on the host, such as package scripts and hooks that are part of the project. Review the work of an agent that you don't trust before you use Git or anything else in its folder.
 
 ### What is removed
 
@@ -286,7 +289,7 @@ dcforge doctor                  # Whether everything works
 
 To try it for one session without changing settings, use `dcforge task run -- claude`. All arguments after `claude` or `codex` are theirs. For Codex you need `dcforge integrate codex` in some repository first, because Codex only runs hooks that you trust.
 
-**This separates ports, databases, services and tools. It is not a security boundary.** The agent itself runs on your computer, can edit all files that you let it edit, and the commands below run there too. It protects from mistakes and from agents getting in each other's way, not from an attack.
+**This separates ports, databases, services and tools. It is not a security boundary.** The agent itself runs on your computer, can edit all files that you let it edit, and the commands below run there too. It protects from mistakes and from agents getting in each other's way, not from an attack: a program in the container that is made for it can run commands on the host, see [Git](#git).
 
 ### What it changes
 

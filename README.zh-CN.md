@@ -99,7 +99,7 @@ dcforge task run -- claude      # 或者只用于这一次会话，不改设置
 - Codex 需要你信任一次 hook。在那之前，它的命令在本机执行。
 - 环境只会用你认可过的配置自动启动：在终端里亲自运行 `dcforge task up` 或 `integrate`，就表示认可。
 
-它隔离的是端口、数据库、服务和工具链，**不是安全边界**，挡不住恶意的 agent：在主机上运行 agent 改过的内容之前，请先审查。
+它隔离的是端口、数据库、服务和工具链，**不是安全边界**，挡不住恶意的 agent：容器里专门针对 dcforge 的程序，能[借 Git 在主机上运行命令](docs/guide.md#git)。在主机上运行 agent 改过的内容之前，请先审查。
 
 Docker Compose 配置需要 Docker Compose 2.24.4 或更高版本，也可以接 Podman 的 socket；不支持 podman-compose。其他命令没有这个要求。详细说明见使用指南（英文）中的[任务环境](docs/guide.md#task-environments)和 [coding agent](docs/guide.md#coding-agents)。
 

@@ -99,7 +99,7 @@ dcforge task run -- claude      # Or only for one session, without changing sett
 - Codex asks you once to trust the hooks. Before that, its commands run on your computer.
 - Environments only start by themselves with a configuration that you approved, by running `dcforge task up` or `integrate` in a terminal.
 
-This separates ports, databases, services and tools. **It is not a security boundary** against a malicious agent: review what it changed before you run it on the host.
+This separates ports, databases, services and tools. **It is not a security boundary** against a malicious agent: a program in the container that is made to attack dcforge can [run commands on the host through Git](docs/guide.md#git). Review what an agent changed before you run it on the host.
 
 Docker Compose configurations need Docker Compose 2.24.4 or later, which can also use Podman's socket. podman-compose is not supported. The other commands work with older versions as before. The guide has all details about [task environments](docs/guide.md#task-environments) and [coding agents](docs/guide.md#coding-agents).
 
