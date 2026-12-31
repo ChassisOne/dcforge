@@ -297,6 +297,7 @@ const INTEGRATE_FLAGS: &[&[Flag]] = &[&[
         "Docker CLI path that the environments of this repository use.",
     ),
     ("dry-run", Bool(false), "Only print the changes."),
+    ("shared", Bool(false), "Also write files in the repository, for everybody who works on it. They do nothing for people without dcforge."),
     (
         "remove",
         Bool(false),
@@ -702,6 +703,18 @@ const COMMANDS: &[CommandInfo] = &[
         about: "Let Claude Code run its commands in the environments of tasks in this repository",
     },
     CommandInfo {
+        name: "integrate codex",
+        flags: INTEGRATE_FLAGS,
+        positionals: NO_POSITIONALS,
+        about: "The same for Codex",
+    },
+    CommandInfo {
+        name: "integrate orca",
+        flags: INTEGRATE_FLAGS,
+        positionals: NO_POSITIONALS,
+        about: "Show what is missing for Claude Code and Codex in Orca, or set it up for a team",
+    },
+    CommandInfo {
         name: "daemon",
         flags: &[],
         positionals: NO_POSITIONALS,
@@ -721,7 +734,7 @@ const COMMANDS: &[CommandInfo] = &[
     },
     CommandInfo {
         name: "hook claude",
-        flags: &[],
+        flags: &[&[("shared", Bool(false), "Whether it is the hook of a team.")]],
         positionals: ("<session-start|session-end>", 1, 1),
         about: HIDDEN,
     },
@@ -733,7 +746,7 @@ const COMMANDS: &[CommandInfo] = &[
     },
     CommandInfo {
         name: "hook codex",
-        flags: &[],
+        flags: &[&[("shared", Bool(false), "Whether it is the hook of a team.")]],
         positionals: NO_POSITIONALS,
         about: HIDDEN,
     },

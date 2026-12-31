@@ -1,11 +1,12 @@
 //! `dcforge integrate claude`: the settings of the user for Claude Code.
 
-use super::edit::{Change, File};
+use super::edit::{self, Change, File, What};
 use crate::bridge::protocol::quote;
 use crate::error::{Error, Result};
 use serde_json::{json, Value};
 
 const PREFIX: &str = "env.CLAUDE_CODE_SHELL_PREFIX";
+const SANDBOX: &str = "sandbox.filesystem.allowWrite[]";
 
 pub struct Claude {
     /// With the settings of the user.
@@ -34,7 +35,7 @@ impl Claude {
     }
 
     /// What is missing in the settings of the user.
-    pub fn changes(&self) -> Result<Vec<Change>> {
+    pub fn changes(&self, backup: &str) -> Result<Vec<Change>> {
         let files = self.files()?;
         for file in &files {
             let other = file.get(PREFIX).as_str().filter(|p| !p.is_empty());
@@ -45,28 +46,25 @@ impl Claude {
                 )));
             }
         }
-        let user = &files[0];
         let hook = |event: &str, timeout: u64| {
             let command = format!("{} {event}", quote(&self.bridge));
             json!({"hooks": [{"type": "command", "command": command, "timeout": timeout}]})
         };
-        let mut changes = vec![
-            user.missing(PREFIX, self.bridge.as_str().into())?,
-            user.missing("hooks.SessionStart[]", hook("session-start", 60))?,
-            user.missing("hooks.SessionEnd[]", hook("session-end", 5))?,
+        let mut wanted = vec![
+            (PREFIX, self.bridge.as_str().into()),
+            ("hooks.SessionStart[]", hook("session-start", 60)),
+            ("hooks.SessionEnd[]", hook("session-end", 5)),
         ];
-        if files
-            .iter()
-            .any(|f| *f.get("sandbox.enabled") == Value::Bool(true))
-        {
-            let folder = self.run_dir.as_str().into();
-            let change = user.missing("sandbox.filesystem.allowWrite[]", folder)?;
-            changes.push(change.map(|change| Change {
-                loosens_sandbox: true,
-                ..change
-            }));
+        let is_on = |file: &File| *file.get("sandbox.enabled") == Value::Bool(true);
+        if files.iter().any(is_on) {
+            wanted.push((SANDBOX, self.run_dir.as_str().into()));
         }
-        Ok(changes.into_iter().flatten().collect())
+        let mut changes = edit::plan(&self.file(), wanted, backup)?;
+        for change in &mut changes {
+            change.loosens_sandbox =
+                change.setting == SANDBOX && matches!(change.what, What::Add(_));
+        }
+        Ok(changes)
     }
 
     /// Whether the user or the project turned off all hooks.
@@ -82,7 +80,6 @@ impl Claude {
 mod tests {
     use super::*;
     use crate::build::BuildFolder;
-    use crate::integrate::edit::{self, What};
     use serde_json::{json, Value};
 
     struct Setup {
@@ -115,10 +112,18 @@ mod tests {
             serde_json::from_str(&text.unwrap()).unwrap()
         }
 
+        fn backup(&self) -> String {
+            let path = self.folder.0.join("backup");
+            path.to_str().unwrap().to_owned()
+        }
+
+        fn changes(&self) -> Result<Vec<Change>> {
+            self.claude.changes(&self.backup())
+        }
+
         fn apply(&self) -> usize {
-            let changes = self.claude.changes().unwrap();
-            let backup = self.folder.0.join("backup");
-            edit::apply(&changes, backup.to_str().unwrap()).unwrap();
+            let changes = self.changes().unwrap();
+            edit::apply(&changes, &self.backup()).unwrap();
             changes.len()
         }
     }
@@ -153,7 +158,7 @@ mod tests {
         ] {
             let setup = Setup::new();
             setup.write(name, &other);
-            let error = setup.claude.changes().unwrap_err().to_string();
+            let error = setup.changes().unwrap_err().to_string();
             assert!(error.contains("/other") && error.contains(name), "{error}");
         }
     }
@@ -176,7 +181,7 @@ mod tests {
         ] {
             let setup = Setup::new();
             setup.write(name, &on);
-            let changes = setup.claude.changes().unwrap();
+            let changes = setup.changes().unwrap();
             let loose: Vec<_> = changes.iter().filter(|c| c.loosens_sandbox).collect();
             assert_eq!(loose.len(), 1, "{name}");
             assert_eq!(loose[0].setting, "sandbox.filesystem.allowWrite[]");

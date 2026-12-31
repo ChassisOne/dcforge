@@ -2,6 +2,7 @@
 
 use super::{client, codex, daemon, place, run_dir, run_file};
 use crate::error::{Error, Result};
+use crate::integrate;
 use crate::integrate::repos::{self, Enabled, Repo};
 use crate::task::{approval, cli, ports, Task};
 use crate::worktree;
@@ -65,11 +66,11 @@ fn register(tool: &str, id: &str, cwd: &str, workspace: &str) -> Result<()> {
 }
 
 /// `dcforge hook <tool>`. What it can't do must not keep a session from starting.
-pub fn run_hook(tool: &str, event: &str) -> ExitCode {
+pub fn run_hook(tool: &str, event: &str, is_shared: bool) -> ExitCode {
     let input = read_input().unwrap_or_default();
     match event {
         "session-start" => {
-            if let Some(output) = start(tool, &input) {
+            if let Some(output) = start(tool, &input, is_shared) {
                 println!("{output}");
             }
         }
@@ -90,14 +91,14 @@ fn read_input() -> Option<Value> {
 }
 
 /// `dcforge hook codex`. If it fails, the script around it keeps the command from running.
-pub fn run_codex_hook() -> ExitCode {
+pub fn run_codex_hook(is_shared: bool) -> ExitCode {
     let Some(input) = read_input() else {
         eprintln!("dcforge: The input of the hook can't be read.");
         return ExitCode::FAILURE;
     };
     let output = match input["hook_event_name"].as_str() {
         Some("PreToolUse") => codex::before_command(&input),
-        Some("SessionStart") => start("codex", &input),
+        Some("SessionStart") => start("codex", &input, is_shared),
         _ => {
             eprintln!("dcforge: This hook is not known.");
             return ExitCode::FAILURE;
@@ -123,12 +124,25 @@ struct Notes {
     user: Option<String>,
 }
 
-/// The output of the hook. None if the repository has no environments.
-pub fn start(tool: &str, input: &Value) -> Option<Value> {
+/// The output of the hook. None if the repository has no environments. The hooks of a team are
+/// shared, and only for those that did not integrate the tool on their computer.
+fn start(tool: &str, input: &Value, is_shared: bool) -> Option<Value> {
     let cwd = input["cwd"].as_str().map(str::to_owned);
     let cwd = cwd.unwrap_or_else(crate::paths::cwd);
     let cwd = std::fs::canonicalize(&cwd).map_or(cwd, |c| c.to_string_lossy().into_owned());
-    let notes = match enabled(&cwd, tool) {
+    let enabled = enabled(&cwd, tool);
+    if is_shared {
+        let has_settings = integrate::has_settings(tool);
+        let is_enabled = !matches!(enabled, Enabled::No);
+        if is_enabled && has_settings {
+            return None;
+        }
+        if !is_enabled || tool == "claude" {
+            let text = format!("dcforge: This repository has task environments for its team, but they are not used on this computer yet. Run 'dcforge integrate {tool}' once.");
+            return Some(json!({"systemMessage": text}));
+        }
+    }
+    let notes = match enabled {
         Enabled::No => return None,
         Enabled::Broken(text) => failure(&text),
         Enabled::Yes(repo) => {

@@ -58,8 +58,8 @@ pub fn run_claude(line: &str) -> ExitCode {
 }
 
 /// `dcforge hook claude`.
-pub fn run_claude_hook(event: &str) -> ExitCode {
-    session::run_hook("claude", event)
+pub fn run_claude_hook(event: &str, is_shared: bool) -> ExitCode {
+    session::run_hook("claude", event, is_shared)
 }
 
 /// `dcforge bridge codex`.
@@ -68,8 +68,8 @@ pub fn run_codex(command: &str) -> ExitCode {
 }
 
 /// `dcforge hook codex`.
-pub fn run_codex_hook() -> ExitCode {
-    session::run_codex_hook()
+pub fn run_codex_hook(is_shared: bool) -> ExitCode {
+    session::run_codex_hook(is_shared)
 }
 
 /// Why the environment of the folder needs the user, who has to approve its configuration.

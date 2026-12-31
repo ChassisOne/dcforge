@@ -1,8 +1,10 @@
 //! Connects tools for agents with the environments of tasks.
 
 mod claude;
+mod codex;
 mod edit;
 pub mod repos;
+mod shared;
 
 use crate::bridge::place::{self, AGENT_VARIABLE};
 use crate::bridge::{self, protocol::quote};
@@ -13,11 +15,14 @@ use crate::js::Obj;
 use crate::options::Args;
 use crate::{error::Error, paths};
 use claude::Claude;
+use codex::Codex;
 use edit::{Change, What};
 use repos::{Enabled, State};
 use serde_json::{json, Value};
 use std::process::ExitCode;
 
+const CODEX_HOOK: &str = include_str!("../../assets/codex-hook.sh");
+const MOVED: &str = "Codex remembers which hooks you trust by their position, which changed for some. Start codex and look at them with /hooks.";
 const USES_ENVIRONMENT: &str = include_str!("../../assets/usesEnvironment.sh");
 
 /// What a command did, or would do.
@@ -43,7 +48,7 @@ pub fn run(args: &Args) -> ExitCode {
         .unwrap_or_else(crate::paths::cwd);
     let is_dry = args.bool("dry-run");
     let outcome = if args.bool("remove") {
-        remove(tool, &folder, is_dry)
+        remove(tool, &folder, is_dry, args.bool("shared"))
     } else {
         add(tool, &folder, is_dry, args)
     };
@@ -103,7 +108,10 @@ fn describe(outcome: &Outcome, tool: &str, is_dry: bool) -> String {
                 What::Add(value) => ('+', value),
                 What::Remove(value) => ('-', value),
             };
-            text += &format!("    {sign} {} = {value}\n", change.setting);
+            text += &match &*change.setting {
+                "" => format!("    {sign} the whole file\n"),
+                setting => format!("    {sign} {setting} = {value}\n"),
+            };
         }
         text
     };
@@ -139,20 +147,83 @@ fn name(tool: &str) -> &'static str {
     }
 }
 
-/// The settings of the tool for Claude Code in this repository.
-fn claude(state: &State) -> Result<Claude> {
-    let variable = |name| std::env::var(name).ok().filter(|v: &String| !v.is_empty());
-    let home = || Some(format!("{}/.claude", variable("HOME")?));
-    let folder = variable("CLAUDE_CONFIG_DIR").or_else(home);
-    let mut projects = vec![state.root.clone()];
-    projects.extend(state.common_dir.strip_suffix("/.git").map(str::to_owned));
-    projects.dedup();
-    Ok(Claude {
-        folder: folder.ok_or_else(|| Error::described("HOME is not set."))?,
-        bridge: format!("{}/claude-bridge", bridge::config_dir()?),
-        run_dir: bridge::run_dir()?,
-        projects,
-    })
+fn variable(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+
+/// The folder with the settings of the user.
+fn settings_folder(variable_name: &str, default: &str) -> Result<String> {
+    let home = || Some(format!("{}/{default}", variable("HOME")?));
+    let folder = variable(variable_name).or_else(home);
+    folder.ok_or_else(|| Error::described("HOME is not set, so there is no folder for settings."))
+}
+
+/// A tool with its settings of the user.
+enum Tool {
+    Claude(Claude),
+    Codex(Codex),
+    /// It starts the others, and has no settings for this.
+    Orca,
+}
+
+impl Tool {
+    fn new(name: &str, state: Option<&State>) -> Result<Self> {
+        let config_dir = bridge::config_dir()?;
+        let run_dir = bridge::run_dir()?;
+        let main = state.and_then(|s| s.common_dir.strip_suffix("/.git"));
+        let mut projects: Vec<_> = state.iter().map(|s| s.root.clone()).collect();
+        projects.extend(main.map(str::to_owned));
+        projects.dedup();
+        Ok(match name {
+            "claude" => Tool::Claude(Claude {
+                folder: settings_folder("CLAUDE_CONFIG_DIR", ".claude")?,
+                bridge: format!("{config_dir}/claude-bridge"),
+                run_dir,
+                projects,
+            }),
+            "codex" => Tool::Codex(Codex {
+                folder: settings_folder("CODEX_HOME", ".codex")?,
+                script: script(CODEX_HOOK, &quote(&program()?), &enabled_list(&config_dir)),
+                run_dir,
+                program: "codex".into(),
+            }),
+            _ => Tool::Orca,
+        })
+    }
+
+    fn file(&self) -> Option<String> {
+        match self {
+            Tool::Claude(claude) => Some(claude.file()),
+            Tool::Codex(codex) => Some(codex.file()),
+            Tool::Orca => None,
+        }
+    }
+
+    fn changes(&self, backup: &str) -> Result<Vec<Change>> {
+        match self {
+            Tool::Claude(claude) => claude.changes(backup),
+            Tool::Codex(codex) => codex.changes(backup),
+            Tool::Orca => Ok(Vec::new()),
+        }
+    }
+
+    fn next_steps(&self, root: &str) -> Vec<String> {
+        match self {
+            Tool::Claude(claude) if claude.has_no_hooks() => vec!["Hooks are turned off with 'disableAllHooks', so sessions can't start the environment. Turn them on, or run 'dcforge task up' before each session.".to_owned()],
+            Tool::Codex(codex) => codex.next_steps(root),
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// Whether the user's settings for the tool have our changes, for the hooks of teams.
+pub fn has_settings(tool: &str) -> bool {
+    let file = Tool::new(tool, None).ok().and_then(|tool| tool.file());
+    let backup = backup().ok();
+    let added = file
+        .zip(backup)
+        .map(|(file, backup)| edit::added(&file, &backup));
+    added.is_some_and(|added| added.is_ok_and(|a| !a.is_empty()))
 }
 
 fn mark(state: &State, what: impl Fn(Value) -> What) -> Change {
@@ -166,14 +237,27 @@ fn mark(state: &State, what: impl Fn(Value) -> What) -> Change {
 
 fn add(tool: &str, folder: &str, is_dry: bool, args: &Args) -> Result<Outcome> {
     let state = repos::state(folder)?;
-    let claude = claude(&state)?;
-    let mut changes = claude.changes()?;
-    if !is_dry {
-        write_script(&claude.bridge)?;
-        edit::apply(&changes, &backup()?)?;
+    let settings = Tool::new(tool, Some(&state))?;
+    let backup = backup()?;
+    let mut changes = settings.changes(&backup)?;
+    if args.bool("shared") {
+        changes.extend(shared::changes(tool, &state.root, &backup)?);
     }
-    let is_enabled = matches!(repos::enabled(&state.root), Enabled::Yes(_));
-    if !is_enabled {
+    if !is_dry {
+        if let Tool::Claude(claude) = &settings {
+            write_script(&claude.bridge)?;
+        }
+        edit::apply(&changes, &backup)?;
+    }
+    if matches!(settings, Tool::Orca) {
+        return Ok(Outcome {
+            changes,
+            next_steps: orca_steps(&state),
+            keeps_settings: false,
+        });
+    }
+    let moves_hooks = changes.iter().any(|c| matches!(c.what, What::Remove(_)));
+    if !matches!(repos::enabled(&state.root), Enabled::Yes(_)) {
         changes.push(mark(&state, What::Add));
     }
     if !is_dry {
@@ -185,8 +269,11 @@ fn add(tool: &str, folder: &str, is_dry: bool, args: &Args) -> Result<Outcome> {
         )?;
     }
     let mut next_steps = Vec::new();
-    if claude.has_no_hooks() {
-        next_steps.push("Hooks are turned off with 'disableAllHooks', so sessions can't start the environment. Turn them on, or run 'dcforge task up' before each session.".to_owned());
+    if !is_dry {
+        next_steps.extend(settings.next_steps(&state.root));
+    }
+    if moves_hooks && tool == "codex" {
+        next_steps.push(MOVED.into());
     }
     next_steps.extend(approval_step(&state.root, is_dry));
     next_steps.push(format!(
@@ -200,6 +287,20 @@ fn add(tool: &str, folder: &str, is_dry: bool, args: &Args) -> Result<Outcome> {
     })
 }
 
+/// Orca starts Claude Code and Codex, which use their own settings.
+fn orca_steps(state: &State) -> Vec<String> {
+    let missing = ["claude", "codex"]
+        .into_iter()
+        .filter(|tool| !state.tools.iter().any(|t| t == tool));
+    let step = |tool| {
+        format!(
+            "Run 'dcforge integrate {tool}' if you use {} in Orca.",
+            name(tool)
+        )
+    };
+    missing.map(step).collect()
+}
+
 fn approval_step(root: &str, is_dry: bool) -> Option<String> {
     match repos::enabled(root) {
         Enabled::Yes(repo) => bridge::approval_hint(root, &repo),
@@ -208,29 +309,38 @@ fn approval_step(root: &str, is_dry: bool) -> Option<String> {
     }
 }
 
-fn remove(tool: &str, folder: &str, is_dry: bool) -> Result<Outcome> {
+fn remove(tool: &str, folder: &str, is_dry: bool, is_shared: bool) -> Result<Outcome> {
     let state = repos::state(folder)?;
-    let file = claude(&state)?.file();
+    let backup = backup()?;
     let keeps_settings = state.elsewhere.iter().any(|t| t == tool);
     let mut changes = Vec::new();
-    if state.is_marked && state.tools.iter().all(|t| t == tool) {
+    let is_only = state.tools.iter().all(|t| t == tool);
+    if state.is_marked && is_only && tool != "orca" {
         changes.push(mark(&state, What::Remove));
+    }
+    let mut own = Vec::new();
+    let mut next_steps = Vec::new();
+    if let Some(file) = Tool::new(tool, None)?.file().filter(|_| !keeps_settings) {
+        own = edit::added(&file, &backup)?;
+        if tool == "codex" && !edit::are_last(&own)? {
+            next_steps.push(MOVED.to_owned());
+        }
+    }
+    if is_shared {
+        own.extend(shared::removal(tool, &state.root, &backup)?);
     }
     if !is_dry {
         // First, so that no command needs what is removed next.
-        repos::disable(folder, tool)?;
-    }
-    if !keeps_settings {
-        let own = edit::added(&file, &backup()?)?;
-        if !is_dry {
-            edit::apply(&own, &backup()?)?;
+        if tool != "orca" {
+            repos::disable(folder, tool)?;
         }
-        changes.extend(own);
+        edit::apply(&own, &backup)?;
     }
     let keeps_settings = keeps_settings && !changes.is_empty();
+    changes.extend(own);
     Ok(Outcome {
         changes,
-        next_steps: Vec::new(),
+        next_steps,
         keeps_settings,
     })
 }
@@ -251,18 +361,27 @@ fn program() -> Result<String> {
     Ok(found.unwrap_or(own).to_string_lossy().into_owned())
 }
 
-/// Fills in what the scripts around dcforge need to know.
-fn script(template: &str, dcforge: &str, config_dir: &str) -> String {
+/// Fills in what the scripts around dcforge need to know. Both values are quoted.
+fn script(template: &str, dcforge: &str, enabled: &str) -> String {
     template
         .replace("@USES_ENVIRONMENT@", USES_ENVIRONMENT.trim_end())
-        .replace("@DCFORGE@", &quote(dcforge))
-        .replace("@ENABLED@", &quote(&format!("{config_dir}/enabled")))
+        .replace("@DCFORGE@", dcforge)
+        .replace("@ENABLED@", enabled)
+}
+
+/// The file with the repositories, quoted.
+fn enabled_list(config_dir: &str) -> String {
+    quote(&format!("{config_dir}/enabled"))
 }
 
 /// The program that Claude Code starts. It stays after `--remove` for sessions that are open.
 fn write_script(path: &str) -> Result<()> {
     let template = include_str!("../../assets/claude-bridge.sh");
-    let text = script(template, &program()?, &bridge::config_dir()?);
+    let text = script(
+        template,
+        &quote(&program()?),
+        &enabled_list(&bridge::config_dir()?),
+    );
     let new = format!("{path}.{}", paths::unique_name());
     paths::write_new(new.as_ref(), text.as_bytes(), 0o755)?;
     std::fs::rename(&new, path).map_err(|e| Error::open(&e, path))

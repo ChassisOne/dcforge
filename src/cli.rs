@@ -672,9 +672,12 @@ pub fn main(args: Vec<String>) -> ExitCode {
         "daemon" => Ok(bridge::run_daemon()),
         "bridge exec" => Ok(bridge::run_exec(&args, positionals)),
         "bridge claude" => Ok(bridge::run_claude(&positionals[0])),
-        "hook claude" => Ok(bridge::run_claude_hook(&positionals[0])),
+        "hook claude" => Ok(bridge::run_claude_hook(
+            &positionals[0],
+            args.bool("shared"),
+        )),
         "bridge codex" => Ok(bridge::run_codex(&positionals[0])),
-        "hook codex" => Ok(bridge::run_codex_hook()),
+        "hook codex" => Ok(bridge::run_codex_hook(args.bool("shared"))),
         "completion" => match completion::script(&positionals[0]) {
             Some(script) => {
                 print!("{script}");

@@ -10,7 +10,7 @@ use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
 
 /// One setting. The names of a path have dots between them, and `[]` at the end is an entry of a
-/// list.
+/// list. Without any name it is the text of a whole file.
 #[derive(Clone, Debug)]
 pub struct Change {
     pub file: String,
@@ -101,6 +101,38 @@ impl File {
             loosens_sandbox: false,
         }))
     }
+}
+
+/// What the file should have. Also removes what another version of dcforge added.
+pub fn plan(file: &str, wanted: Vec<(&str, Value)>, backup: &str) -> Result<Vec<Change>> {
+    let current = File::read(file)?;
+    let is_old = |change: &Change| match &change.what {
+        What::Remove(old) => !wanted
+            .iter()
+            .any(|(setting, value)| (*setting, value) == (change.setting.as_str(), old)),
+        What::Add(_) => false,
+    };
+    let old = added(file, backup)?;
+    let mut changes: Vec<_> = old.into_iter().filter(is_old).collect();
+    for (setting, value) in &wanted {
+        changes.extend(current.missing(setting, value.clone())?);
+    }
+    Ok(changes)
+}
+
+/// Whether nothing follows after what the changes remove from lists.
+pub fn are_last(changes: &[Change]) -> Result<bool> {
+    for change in changes {
+        let file = File::read(&change.file)?;
+        let names = change.setting.trim_end_matches("[]");
+        let last = file.get(names).as_array().and_then(|list| list.last());
+        if let (What::Remove(old), Some(last)) = (&change.what, last) {
+            if last != old {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 fn has(value: &Value, setting: &str, wanted: &Value) -> bool {
@@ -236,6 +268,16 @@ pub fn apply(changes: &[Change], backup: &str) -> Result<()> {
     let mut files: Vec<&str> = changes.iter().map(|c| c.file.as_str()).collect();
     files.dedup();
     for file in files {
+        let whole = changes
+            .iter()
+            .find(|c| c.file == file && c.setting.is_empty());
+        if let Some(change) = whole {
+            match &change.what {
+                What::Add(text) => replace(file, None, text.as_str())?,
+                What::Remove(text) => replace(file, text.as_str(), None)?,
+            }
+            continue;
+        }
         apply_to(file, changes.iter().filter(|c| c.file == file), backup)?;
     }
     Ok(())

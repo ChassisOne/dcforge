@@ -3,9 +3,9 @@
 import json
 import os
 import shlex
+import shutil
 
 from bridge_tests import claude_env, claude_line, did_not_run
-from run import Skip
 from task_tests import in_terminal, on_host
 from worktree_tests import repository
 
@@ -170,3 +170,155 @@ def test_integrate_errors(t):
             assert f.read() == text
         assert on_host(t.ws, t, "config", "--default", "none", "dcforge.tasks").strip() == "none"
     assert integrate(t, "vim").code == 1
+
+
+def codex_hooks(folder):
+    with open(f"{folder}/hooks.json") as f:
+        return json.load(f)["hooks"]
+
+
+def run_hook(t, hooks, event, cwd=None, command="uname", **env):
+    """Runs our hook, which is the last one."""
+    data = {"session_id": "s", "cwd": cwd or t.ws, "hook_event_name": event, "tool_name": "Bash", "tool_input": {"command": command}}
+    return t.sh("/bin/sh", "-c", hooks[event][-1]["hooks"][-1]["command"], cwd=cwd or t.ws, stdin=json.dumps(data), env=env)
+
+
+def fake_codex(t, state="trusted"):
+    """A `codex` in the path that says that the hooks have this state."""
+    script = f"""#!/usr/bin/env python3
+import json, os, sys
+for line in sys.stdin:
+    d = json.loads(line)
+    if d.get("method") == "hooks/list":
+        with open(os.environ["CODEX_HOME"] + "/hooks.json") as f:
+            groups = json.load(f)["hooks"].values()
+        hooks = [{{"command": h["command"], "trustStatus": "{state}"}} for g in groups for e in g for h in e["hooks"]]
+        print(json.dumps({{"id": d["id"], "result": {{"data": [{{"hooks": hooks}}]}}}}), flush=True)
+    elif "id" in d:
+        print(json.dumps({{"id": d["id"], "result": {{}}}}), flush=True)
+"""
+    t.write({f"{t.folder}/fake/codex": script})
+    os.chmod(f"{t.folder}/fake/codex", 0o755)
+    return {"PATH": f"{t.folder}/fake:{os.environ['PATH']}"}
+
+
+def test_integrate_codex(t):
+    repository(t)
+    t.image()
+    home = t.env["CODEX_HOME"]
+    text = '{"hooks": {"PreToolUse": [{"matcher": "x", "hooks": []}]}}'
+    t.write({f"{home}/hooks.json": text})
+    result = integrate(t, "codex", "--docker-path", t.options.docker_path, **fake_codex(t, "untrusted")).ok()
+    assert result.json["nextSteps"][0].startswith("Start codex and trust the two hooks"), result.out
+    result = integrate(t, "codex", "--docker-path", t.options.docker_path, **fake_codex(t)).ok()
+    assert result.json["changes"] == [] and not any("/hooks" in s for s in result.json["nextSteps"]), result.out
+    t.cli("task up").ok()
+    hooks = codex_hooks(home)
+    changed = run_hook(t, hooks, "PreToolUse").ok().json["hookSpecificOutput"]["updatedInput"]["command"]
+    assert t.sh("/bin/bash", "-c", changed, cwd=t.ws).ok().out == "Linux\n"
+    assert "Linux" in run_hook(t, hooks, "SessionStart").ok().json["hookSpecificOutput"]["additionalContext"]
+    assert run_hook(t, hooks, "PreToolUse", cwd=t.folder).ok().out == ""
+
+
+def test_integrate_codex_remove(t):
+    repository(t)
+    home = t.env["CODEX_HOME"]
+    text = '{ "hooks": {"PreToolUse": [{"matcher": "x", "hooks": []}]}}'
+    t.write({f"{home}/hooks.json": text})
+    env = fake_codex(t)
+    integrate(t, "codex", **env).ok()
+    integrate(t, "claude", **env).ok()
+    removed = integrate(t, "codex", "--remove", **env).ok().json["changes"]
+    assert {c["setting"] for c in removed} == {"hooks.SessionStart[]", "hooks.PreToolUse[]"}, removed
+    with open(f"{home}/hooks.json") as f:
+        assert f.read() == text
+    assert on_host(t.ws, t, "config", "dcforge.tasks").strip() == "true", "Claude Code still uses it"
+    integrate(t, "codex", **env).ok()
+    with open(f"{home}/hooks.json") as f:
+        hooks = json.load(f)
+    hooks["hooks"]["PreToolUse"].append({"matcher": "later", "hooks": []})
+    t.write({f"{home}/hooks.json": hooks})
+    result = integrate(t, "codex", "--remove", **env).ok()
+    assert [h["matcher"] for h in codex_hooks(home)["PreToolUse"]] == ["x", "later"]
+    assert any("trust" in s for s in result.json["nextSteps"]), result.out
+
+
+def test_integrate_orca(t):
+    repository(t)
+    result = integrate(t, "orca").ok()
+    assert result.json["changes"] == []
+    assert [s for s in result.json["nextSteps"] if "integrate claude" in s] and [s for s in result.json["nextSteps"] if "integrate codex" in s]
+    integrate(t, "claude").ok()
+    steps = integrate(t, "orca").ok().json["nextSteps"]
+    assert not any("integrate claude" in s for s in steps) and any("integrate codex" in s for s in steps), steps
+
+
+def without_dcforge(t):
+    """A path with only Git, from the computer of somebody else."""
+    tools = f"{t.folder}/tools"
+    os.makedirs(tools, exist_ok=True)
+    for name in ["git", "sh", "cat"]:
+        if not os.path.exists(f"{tools}/{name}"):
+            os.symlink(shutil.which(name), f"{tools}/{name}")
+    return {"PATH": tools, "DCFORGE_CONFIG_DIR": f"{t.folder}/other", "HOME": f"{t.folder}/other"}
+
+
+def shared_scripts(t):
+    with open(f"{t.ws}/orca.yaml") as f:
+        orca = f.read()
+    with open(f"{t.ws}/.codex/environments/environment.toml") as f:
+        toml = f.read()
+    setup, archive = orca.split("  archive: |\n")
+    lines = lambda text: "\n".join(line.strip() for line in text.splitlines())
+    parts = toml.split("'''")
+    return [lines(setup.split("  setup: |\n")[1]), lines(archive), parts[1], parts[3]]
+
+
+def test_integrate_shared_without_dcforge(t):
+    repository(t)
+    for tool in ["claude", "codex", "orca"]:
+        integrate(t, tool, "--shared", **fake_codex(t)).ok()
+    changed = on_host(t.ws, t, "status", "--porcelain", "-uall").split()
+    for file in [".claude/settings.json", ".codex/hooks.json", ".codex/environments/environment.toml", "orca.yaml"]:
+        assert file in changed, changed
+    with open(f"{t.ws}/.claude/settings.json") as f:
+        claude = json.load(f)["hooks"]
+    codex = codex_hooks(f"{t.ws}/.codex")
+    on_host(t.ws, t, "config", "--unset", "dcforge.tasks")  # Somebody else has only the files.
+    env = without_dcforge(t)
+    for hooks, event in [(claude, "SessionStart"), (codex, "SessionStart"), (codex, "PreToolUse")]:
+        result = run_hook(t, hooks, event, **env)
+        assert result.code == 0 and "dcforge is not installed" in result.out + result.err, (event, vars(result))
+    for script in shared_scripts(t):
+        result = t.sh("/bin/sh", "-c", script, cwd=t.ws, env=env)
+        assert result.code == 0 and "dcforge is not installed" in result.out + result.err, (script, vars(result))
+    # With dcforge, but not integrated.
+    env = {**claude_env(t), "DCFORGE_CONFIG_DIR": f"{t.folder}/other", "CLAUDE_CONFIG_DIR": f"{t.folder}/other", "CODEX_HOME": f"{t.folder}/other"}
+    for hooks, tool in [(claude, "claude"), (codex, "codex")]:
+        result = run_hook(t, hooks, "SessionStart", **env).ok()
+        assert f"dcforge integrate {tool}" in result.json["systemMessage"], vars(result)
+    assert run_hook(t, codex, "PreToolUse", **env).ok().out == ""
+
+
+def test_integrate_shared(t):
+    repository(t)
+    t.image()
+    fake = fake_codex(t)
+    for tool in ["claude", "codex"]:
+        integrate(t, tool, "--shared", "--docker-path", t.options.docker_path, **fake).ok()
+    t.cli("task up").ok()
+    env = claude_env(t)
+    codex = codex_hooks(f"{t.ws}/.codex")
+    with open(f"{t.ws}/.claude/settings.json") as f:
+        claude = json.load(f)["hooks"]
+    # The hooks of the user do this already.
+    for hooks in [claude, codex]:
+        assert run_hook(t, hooks, "SessionStart", **env).ok().out == ""
+    changed = run_hook(t, codex, "PreToolUse", **env).ok().json["hookSpecificOutput"]["updatedInput"]["command"]
+    assert t.sh("/bin/bash", "-c", changed, cwd=t.ws, env=env).ok().out == "Linux\n"
+    # An enabled repository never falls back to the host.
+    did_not_run(run_hook(t, codex, "PreToolUse", **{**without_dcforge(t), "DCFORGE_CONFIG_DIR": t.env["DCFORGE_CONFIG_DIR"]}), 2)
+    for tool in ["claude", "codex"]:
+        integrate(t, tool, "--shared", "--remove", **fake).ok()
+    assert "claude" not in on_host(t.ws, t, "status", "--porcelain", "-uall") + str(os.listdir(t.env["CLAUDE_CONFIG_DIR"]))
+    assert not os.path.exists(f"{t.ws}/.codex/hooks.json")
