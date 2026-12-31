@@ -1,6 +1,6 @@
 //! The sessions of agents: the hooks at their start and end, which run outside of sandboxes.
 
-use super::{client, daemon, place, run_dir, run_file};
+use super::{client, codex, daemon, place, run_dir, run_file};
 use crate::error::{Error, Result};
 use crate::integrate::repos::{self, Enabled, Repo};
 use crate::task::{approval, cli, ports, Task};
@@ -66,9 +66,7 @@ fn register(tool: &str, id: &str, cwd: &str, workspace: &str) -> Result<()> {
 
 /// `dcforge hook <tool>`. What it can't do must not keep a session from starting.
 pub fn run_hook(tool: &str, event: &str) -> ExitCode {
-    let mut input = String::new();
-    let _ = std::io::stdin().take(1 << 24).read_to_string(&mut input);
-    let input: Value = serde_json::from_str(&input).unwrap_or_default();
+    let input = read_input().unwrap_or_default();
     match event {
         "session-start" => {
             if let Some(output) = start(tool, &input) {
@@ -80,6 +78,33 @@ pub fn run_hook(tool: &str, event: &str) -> ExitCode {
             eprintln!("dcforge: There is no hook '{event}'.");
             return ExitCode::FAILURE;
         }
+    }
+    ExitCode::SUCCESS
+}
+
+fn read_input() -> Option<Value> {
+    let mut input = String::new();
+    let mut stdin = std::io::stdin().take(1 << 26);
+    stdin.read_to_string(&mut input).ok()?;
+    serde_json::from_str(&input).ok()
+}
+
+/// `dcforge hook codex`. If it fails, the script around it keeps the command from running.
+pub fn run_codex_hook() -> ExitCode {
+    let Some(input) = read_input() else {
+        eprintln!("dcforge: The input of the hook can't be read.");
+        return ExitCode::FAILURE;
+    };
+    let output = match input["hook_event_name"].as_str() {
+        Some("PreToolUse") => codex::before_command(&input),
+        Some("SessionStart") => start("codex", &input),
+        _ => {
+            eprintln!("dcforge: This hook is not known.");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Some(output) = output {
+        println!("{output}");
     }
     ExitCode::SUCCESS
 }
@@ -127,6 +152,14 @@ fn failure(reason: &str) -> Notes {
         model: format!("The shell commands of this session belong in a container, the task environment, but that did not start: {reason}\nCommands fail until the user has solved this. Tell them, and don't work around it."),
         user: Some(format!("The task environment did not start. {reason}")),
     }
+}
+
+/// Why `dcforge task up` in the folder needs the user.
+pub fn hint(cwd: &str, repo: &Repo) -> Option<String> {
+    let base = daemon::configured_folder(cwd, &repo.root);
+    let task = Task::resolve(&base, None).ok()?;
+    let docker = daemon::docker(repo, Some(&task));
+    approval::hint(&task, &approval::fingerprint(&task, &docker))
 }
 
 /// Starts the environment, and waits for a short time.

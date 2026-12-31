@@ -3,7 +3,7 @@
 
 use super::place::{place, Place, Side, AGENT_VARIABLE};
 use super::protocol::{quote, Request};
-use super::{client, session, UNREACHABLE};
+use super::{client, refuse, session, UNREACHABLE};
 use crate::integrate::repos::{Enabled, Repo};
 use crate::{paths, worktree};
 use std::os::fd::AsRawFd;
@@ -141,18 +141,6 @@ fn original_shell(name: &str, own: Option<String>, users: Option<String>) -> Str
 fn shell(name: &str) -> String {
     let variable = |name| std::env::var(name).ok();
     original_shell(name, variable("CLAUDE_CODE_SHELL"), variable("SHELL"))
-}
-
-fn refuse(message: impl std::fmt::Display) -> ExitCode {
-    let message = message.to_string();
-    let message = message.trim_start_matches("dcforge: ");
-    let missing = if message.contains("The command did not run.") {
-        ""
-    } else {
-        "\nThe command did not run."
-    };
-    eprintln!("dcforge: {message}{missing}");
-    UNREACHABLE.into()
 }
 
 /// As if we were not there.

@@ -17,29 +17,8 @@ case $line in
 *) exec /bin/sh -c "$line" ;;
 esac
 
-# Whether the `.git` folder of the current one is in the list, also if it was moved.
-is_listed() {
-    [ -f "$enabled" ] || return 1
-    common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || common=
-    [ -z "$common" ] || common=$(cd "$common" 2>/dev/null && pwd -P)
-    here=$(pwd -P)
-    while read -r known; do
-        [ -n "$known" ] || continue
-        [ "$common" != "$known" ] || return 0
-        case $here/ in "${known%/.git}"/*) return 0 ;; esac
-        folder=$here
-        while [ -n "$folder" ]; do
-            if [ -f "$folder/.git" ]; then
-                read -r pointer <"$folder/.git"
-                case $pointer in "gitdir: $known/worktrees/"*) return 0 ;; esac
-            fi
-            folder=${folder%/*}
-        done
-    done <"$enabled"
-    return 1
-}
-
-if [ "$(git config --get dcforge.tasks 2>/dev/null)" = true ] || is_listed; then
+@USES_ENVIRONMENT@
+if uses_environment; then
     echo "dcforge: '$dcforge' is missing, so the task environment can't be reached. The command did not run. Install dcforge again, and run 'dcforge integrate claude'." >&2
     exit 126
 fi

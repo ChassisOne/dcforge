@@ -5,6 +5,7 @@
 
 mod claude;
 mod client;
+mod codex;
 mod daemon;
 pub mod place;
 mod pool;
@@ -60,9 +61,32 @@ pub fn run_claude_hook(event: &str) -> ExitCode {
     session::run_hook("claude", event)
 }
 
+/// `dcforge bridge codex`.
+pub fn run_codex(command: &str) -> ExitCode {
+    codex::run(command)
+}
+
+/// `dcforge hook codex`.
+pub fn run_codex_hook() -> ExitCode {
+    session::run_codex_hook()
+}
+
 /// `dcforge daemon`.
 pub fn run_daemon() -> ExitCode {
     daemon::serve()
+}
+
+/// For a command of an agent that does not run.
+fn refuse(message: impl std::fmt::Display) -> ExitCode {
+    let message = message.to_string();
+    let message = message.trim_start_matches("dcforge: ");
+    let missing = if message.contains("The command did not run.") {
+        ""
+    } else {
+        "\nThe command did not run."
+    };
+    eprintln!("dcforge: {message}{missing}");
+    UNREACHABLE.into()
 }
 
 /// Whether a sandbox can be the reason.

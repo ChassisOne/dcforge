@@ -701,6 +701,18 @@ const COMMANDS: &[CommandInfo] = &[
         about: HIDDEN,
     },
     CommandInfo {
+        name: "bridge codex",
+        flags: &[],
+        positionals: ("<cmd>", 1, 1),
+        about: HIDDEN,
+    },
+    CommandInfo {
+        name: "hook codex",
+        flags: &[],
+        positionals: NO_POSITIONALS,
+        about: HIDDEN,
+    },
+    CommandInfo {
         name: "completion",
         flags: &[],
         positionals: ("<bash|zsh|fish>", 1, 1),
@@ -1375,7 +1387,14 @@ mod tests {
 
     #[test]
     fn commands_are_hidden() {
-        for name in ["daemon", "bridge exec", "bridge claude", "hook claude"] {
+        for name in [
+            "daemon",
+            "bridge exec",
+            "bridge claude",
+            "hook claude",
+            "bridge codex",
+            "hook codex",
+        ] {
             assert!(find_command(name).is_some(), "{name}");
         }
         let shown = [

@@ -6,6 +6,8 @@ import json
 import os
 import pty
 import select
+import shlex
+import shutil
 import signal
 import statistics
 import struct
@@ -32,7 +34,7 @@ def record(t, *folders, **settings):
     """The records of the computer for these repositories."""
     commons = [on_host(f, t, "rev-parse", "--path-format=absolute", "--git-common-dir").strip() for f in folders]
     commons = [os.path.realpath(c) for c in commons]
-    repo = {"tools": ["claude"], "dockerPath": t.options.docker_path, "dockerHost": None, "dockerContext": None, **settings}
+    repo = {"tools": ["claude", "codex"], "dockerPath": t.options.docker_path, "dockerHost": None, "dockerContext": None, **settings}
     config = t.env["DCFORGE_CONFIG_DIR"]
     t.write({f"{config}/repos.json": {"version": 1, "repos": {c: repo for c in commons}},
              f"{config}/enabled": "".join(f"{c}\n" for c in commons)})
@@ -538,15 +540,23 @@ def test_bridge_not_enabled(t):
     assert claude(t, "uname").ok().out == f"{os.uname().sysname}\n"
 
 
+def script(t, name, program):
+    """The script around dcforge as `integrate` writes it."""
+    def read(name):
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../assets", name)) as f:
+            return f.read()
+
+    text = read(name)
+    values = {"@DCFORGE@": shlex.quote(program), "@ENABLED@": shlex.quote(f"{t.env['DCFORGE_CONFIG_DIR']}/enabled"), "@USES_ENVIRONMENT@": read("usesEnvironment.sh")}
+    for name, value in values.items():
+        assert text.count(name) == 1, name
+        text = text.replace(name, value)
+    return text
+
+
 def bridge_script(t, program):
-    """What `integrate` installs."""
-    assets = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../assets")
-    with open(f"{assets}/claude-bridge.sh") as f:
-        text = f.read()
-    assert text.count("@DCFORGE@") == 1 and text.count("@ENABLED@") == 1
-    text = text.replace("@DCFORGE@", f"'{program}'").replace("@ENABLED@", f"'{t.env['DCFORGE_CONFIG_DIR']}/enabled'")
     path = f"{t.folder}/a b/claude-bridge"
-    t.write({path: text})
+    t.write({path: script(t, "claude-bridge.sh", program)})
     os.chmod(path, 0o755)
     return [path]
 
@@ -698,3 +708,120 @@ def test_bridge_task_up_unapproved(t):
     assert not os.path.exists(f"{t.ws}/planted")
     result = claude_hook(t, "SessionStart").ok()
     assert "in a terminal" in result.json["systemMessage"] and not os.path.exists(f"{t.ws}/planted")
+
+
+def codex_hook(t, command, cwd=None, event="PreToolUse", program=None, **env):
+    """Runs the hook for a command of the model. `program` is the dcforge in its script."""
+    cwd = cwd or t.ws
+    text = script(t, "codex-hook.sh", program or os.path.realpath(t.options.ours))
+    data = {"session_id": "c-1", "cwd": cwd, "hook_event_name": event}
+    data.update({"source": "startup"} if event == "SessionStart" else {"tool_name": "Bash", "tool_input": {"command": command}})
+    env = {"CODEX_HOME": f"{t.folder}/codex", "SHELL": "/bin/bash", **env}
+    return t.sh("/bin/sh", "-c", text, cwd=cwd, stdin=json.dumps(data), env=env)
+
+
+def codex(t, command, cwd=None, **env):
+    """Runs a command like Codex with the hook. None if it was denied."""
+    result = codex_hook(t, command, cwd, **env).ok()
+    if result.out:
+        output = result.json["hookSpecificOutput"]
+        assert output["hookEventName"] == "PreToolUse", output
+        if output["permissionDecision"] == "deny":
+            return None, output["permissionDecisionReason"]
+        assert output["permissionDecision"] == "allow", output
+        command = output["updatedInput"]["command"]
+    return t.sh("/bin/bash", "-c", command, cwd=cwd or t.ws, env={"SHELL": "/bin/bash", **env}), command
+
+
+def test_codex_hook_round_trip(t):
+    ready(t)
+    result, command = codex(t, "uname; echo 'a  \"b\"' && cd / && exit 6")
+    assert (result.code, result.out) == (6, "Linux\na  \"b\"\n"), vars(result)
+    assert codex(t, command)[0].out == result.out, "changed once"
+    result, _ = codex(t, "git config x.y z")
+    assert result.code == 0 and on_host(t.ws, t, "config", "x.y").strip() == "z"
+    result, reason = codex(t, "make; git config x.y other")
+    assert result is None and "2. On the user's computer: git config x.y other" in reason, reason
+    result, reason = codex(t, "dcforge task rm")
+    assert result is None and "The command did not run." in reason, reason
+    # What the hook would not have changed.
+    did_not_run(t.sh(t.options.ours, "bridge", "codex", "git config x.y other", cwd=t.ws))
+    # In other repositories nothing changes.
+    result, command = codex(t, "uname", cwd=t.folder)
+    assert command == "uname", command
+    assert t.sh(t.options.ours, "bridge", "codex", "uname; exit 3", cwd=t.folder).out == f"{os.uname().sysname}\n"
+    # The model can choose the folder.
+    data = {"cwd": t.folder, "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "make", "workdir": t.ws}}
+    changed = t.sh(t.options.ours, "hook", "codex", stdin=json.dumps(data)).json["hookSpecificOutput"]["updatedInput"]
+    assert "bridge codex" in changed["command"] and changed["workdir"] == t.ws, changed
+    patch = {**data, "cwd": t.ws, "tool_name": "apply_patch"}
+    assert t.sh(t.options.ours, "hook", "codex", stdin=json.dumps(patch)).ok().out == ""
+
+
+def test_codex_hook_session(t):
+    ready(t)
+    result = codex_hook(t, None, event="SessionStart").ok()
+    assert "Linux" in result.json["hookSpecificOutput"]["additionalContext"], result.out
+    assert os.listdir(f"{t.env['DCFORGE_RUN_DIR']}/sessions") == ["codex-c-1.json"]
+    t.image(initializeCommand="touch planted")
+    result = codex_hook(t, None, event="SessionStart").ok()
+    assert "in a terminal" in result.json["systemMessage"], result.out
+    result, reason = codex(t, "dcforge task up")
+    assert result is None and "in a terminal" in reason, reason
+    assert not os.path.exists(f"{t.ws}/planted")
+
+
+def test_codex_hook_without_dcforge(t):
+    repository(t)
+    t.image()
+    missing = f"{t.folder}/none/dcforge"
+    assert codex_hook(t, "ls", program=missing).ok().out == ""
+    enable(t)
+    did_not_run(codex_hook(t, "ls", program=missing), 2)
+    on_host(t.ws, t, "config", "--unset", "dcforge.tasks")
+    did_not_run(codex_hook(t, "ls", program=missing), 2)
+    result, reason = codex(t, "ls")
+    assert result is None and "dcforge integrate" in reason, reason
+    codex_hook(t, "ls", program=missing, cwd=t.folder).ok()
+
+
+def test_codex_hook_crash(t):
+    repository(t)
+    t.image()
+    crash = f"{t.folder}/crash"
+    t.write({crash: "#!/bin/sh\nexit 101\n"})
+    os.chmod(crash, 0o755)
+    codex_hook(t, "ls", program=crash).ok()
+    enable(t)
+    did_not_run(codex_hook(t, "ls", program=crash), 2)
+    result = t.sh(t.options.ours, "hook", "codex", stdin="{", cwd=t.ws)
+    assert result.code == 1 and result.err, vars(result)
+
+
+def test_codex_sandbox(t):
+    if not os.getuid():
+        raise Skip("root can write everywhere")
+    ready(t)
+    _, command = codex(t, "touch no")
+    os.chmod(t.env["DCFORGE_RUN_DIR"], 0o500)
+    try:
+        result = t.sh("/bin/sh", "-c", command, cwd=t.ws)
+        did_not_run(result)
+        assert "Codex's read-only sandbox" in result.err, result.err
+    finally:
+        os.chmod(t.env["DCFORGE_RUN_DIR"], 0o700)
+
+
+def test_codex_real_rules(t):
+    if not shutil.which("codex"):
+        raise Skip("needs codex")
+    ready(t)
+    rules = 'prefix_rule(pattern=["touch"], decision="forbidden", justification="no touching")\nprefix_rule(pattern=["make"], decision="prompt")\n'
+    t.write({f"{t.folder}/codex/rules/default.rules": rules, ".codex/rules/more.rules": 'prefix_rule(pattern=["rm"], decision="forbidden")\n'})
+    for command, expected in [("ls && touch x", "no touching"), ("make", "approval"), ("rm x", "forbid")]:
+        result, reason = codex(t, command)
+        assert result is None and expected in reason, reason
+    assert codex(t, "uname")[0].out == "Linux\n"
+    t.write({".codex/rules/more.rules": "prompt("})
+    result, reason = codex(t, "uname")
+    assert result is None and "can't be checked" in reason, reason

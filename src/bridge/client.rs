@@ -138,6 +138,21 @@ pub fn run(request: &Request) -> Result<Finished> {
     Ok(transfer(request.tty, to_daemon, from_daemon))
 }
 
+/// What runs on the host for the environment that the folder is in.
+pub fn host_commands(cwd: &str) -> Result<Vec<String>> {
+    let request = Request {
+        version: VERSION.into(),
+        cwd: cwd.to_owned(),
+        // It never runs in the container, so the answer is only the list.
+        command: "dcforge doctor".into(),
+        tty: false,
+        agent: true,
+    };
+    let finished = run(&request)?;
+    let error = || unreachable("The daemon did not say what runs on this computer");
+    finished.host.ok_or_else(error)
+}
+
 /// Sends the request and returns the pipes, without that of the output if nobody writes to it.
 fn send(
     run: &str,

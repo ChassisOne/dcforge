@@ -111,7 +111,6 @@ pub fn place(command: &str, host: &[String]) -> Place {
 }
 
 /// The simple commands of a flat chain, as words. None if it has other structure.
-#[allow(dead_code)] // Until the hook of Codex uses it.
 pub fn simple_commands(command: &str) -> Option<Vec<Vec<String>>> {
     let list = parse(command).ok()?;
     let mut commands = Vec::new();
@@ -525,7 +524,6 @@ struct Word {
     /// Without quotes.
     text: String,
     /// Whether the shell replaces something in it.
-    #[allow(dead_code)] // Like `simple_commands`.
     expands: bool,
 }
 
