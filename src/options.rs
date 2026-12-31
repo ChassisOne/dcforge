@@ -285,6 +285,25 @@ const STOP_FLAGS: &[Flag] = &[
     ),
 ];
 
+const INTEGRATE_FLAGS: &[&[Flag]] = &[&[
+    (
+        "workspace-folder",
+        Text,
+        "A folder in the repository. By default the current folder.",
+    ),
+    (
+        "docker-path",
+        Text,
+        "Docker CLI path that the environments of this repository use.",
+    ),
+    ("dry-run", Bool(false), "Only print the changes."),
+    (
+        "remove",
+        Bool(false),
+        "Undo the changes. If other repositories still use the tool, only for this repository.",
+    ),
+]];
+
 const TASK_FLAGS: &[Flag] = &[
     COMPOSE_PATH,
     COMPOSE_ENV_FILE,
@@ -677,6 +696,12 @@ const COMMANDS: &[CommandInfo] = &[
     },
     // For the programs that dcforge starts, or that agents start for it.
     CommandInfo {
+        name: "integrate claude",
+        flags: INTEGRATE_FLAGS,
+        positionals: NO_POSITIONALS,
+        about: "Let Claude Code run its commands in the environments of tasks in this repository",
+    },
+    CommandInfo {
         name: "daemon",
         flags: &[],
         positionals: NO_POSITIONALS,
@@ -871,7 +896,7 @@ fn similar(unknown: &str, command: Option<&str>) -> Option<String> {
 }
 
 /// The groups of commands.
-pub const GROUPS: [&str; 3] = ["features", "templates", "task"];
+pub const GROUPS: [&str; 4] = ["features", "templates", "task", "integrate"];
 
 fn is_group(name: &str) -> bool {
     GROUPS.contains(&name) || ["bridge", "hook"].contains(&name)

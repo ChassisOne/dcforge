@@ -79,15 +79,27 @@ pub fn enabled(folder: &str) -> Enabled {
     }
 }
 
-#[allow(dead_code)] // Until there is `dcforge integrate`.
 pub fn enable(folder: &str, tool: &str, docker: &Docker) -> Result<()> {
     Records::new(bridge::config_dir()?).enable(folder, tool, docker)
 }
 
-/// Returns whether another repository still uses the tool.
-#[allow(dead_code)] // Until there is `dcforge integrate`.
-pub fn disable(folder: &str, tool: &str) -> Result<bool> {
+pub fn disable(folder: &str, tool: &str) -> Result<()> {
     Records::new(bridge::config_dir()?).disable(folder, tool)
+}
+
+/// What is known about the repository of a folder.
+pub struct State {
+    /// The folder of the repository or linked worktree.
+    pub root: String,
+    pub common_dir: String,
+    pub is_marked: bool,
+    pub tools: Vec<String>,
+    /// The tools of other repositories that still exist.
+    pub elsewhere: Vec<String>,
+}
+
+pub fn state(folder: &str) -> Result<State> {
+    Records::new(bridge::config_dir()?).state(folder)
 }
 
 struct Records {
@@ -111,9 +123,7 @@ impl Records {
             let Some(common) = common_dir(&root) else {
                 continue;
             };
-            let text = std::fs::read_to_string(format!("{common}/config")).unwrap_or_default();
-            let mark = worktree::config_value(&text, "dcforge", "tasks");
-            let is_marked = mark.is_some_and(|mark| mark == "true");
+            let is_marked = mark(&common).is_some_and(|mark| mark == "true");
             let repo = match records.get_or_insert_with(|| self.read()) {
                 Ok(repos) => repos
                     .get(&common)
@@ -172,19 +182,40 @@ impl Records {
         git_config(&root, &["dcforge.tasks", "true"], &docker.log)
     }
 
-    fn disable(&self, folder: &str, tool: &str) -> Result<bool> {
-        let _lock = settings::lock(&self.path(FILE))?;
-        let mut repos = self.read()?;
+    /// The folder of the repository, and its `.git` folder, also if that was moved.
+    fn find(&self, folder: &str, repos: &Obj) -> Result<(String, String)> {
         let found = repository(folder);
         let is_known = |(_, common): &(String, String)| repos.contains_key(common);
         let owner = || {
             let real = std::fs::canonicalize(folder).ok()?;
             Some((folder.to_owned(), self.owner(&real.to_string_lossy())?))
         };
-        let (root, common) = match found {
-            Ok(found) if is_known(&found) => found,
-            found => owner().map_or(found, Ok)?,
-        };
+        match found {
+            Ok(found) if is_known(&found) => Ok(found),
+            found => owner().map_or(found, Ok),
+        }
+    }
+
+    fn state(&self, folder: &str) -> Result<State> {
+        let repos = self.read()?;
+        let (root, common_dir) = self.find(folder, &repos)?;
+        let others = repos
+            .iter()
+            .filter(|(common, _)| **common != common_dir && Path::new(common).is_dir());
+        let elsewhere = others.flat_map(|(_, repo)| str_list(repo.get("tools")));
+        Ok(State {
+            is_marked: mark(&common_dir).is_some(),
+            tools: str_list(repos.get(&common_dir).and_then(|repo| repo.get("tools"))),
+            elsewhere: elsewhere.collect(),
+            root,
+            common_dir,
+        })
+    }
+
+    fn disable(&self, folder: &str, tool: &str) -> Result<()> {
+        let _lock = settings::lock(&self.path(FILE))?;
+        let mut repos = self.read()?;
+        let (root, common) = self.find(folder, &repos)?;
         if let Some(old) = repos.get(&common) {
             let mut repo = Repo::from_json(&root, &common, old);
             repo.tools.retain(|t| t != tool);
@@ -199,11 +230,7 @@ impl Records {
         } else {
             unmark(&root, &common)?;
         }
-        let uses_tool = |(common, repo): (&String, &Value)| {
-            let tools = str_list(repo.get("tools"));
-            Path::new(common).is_dir() && tools.iter().any(|t| t == tool)
-        };
-        Ok(repos.iter().any(uses_tool))
+        Ok(())
     }
 
     /// The values of the `.git` folders.
@@ -243,9 +270,14 @@ fn repository(folder: &str) -> Result<(String, String)> {
     found.ok_or_else(|| Error::described(format!("'{folder}' is not in a Git repository.")))
 }
 
-fn unmark(root: &str, common: &str) -> Result<()> {
+/// `dcforge.tasks` in the configuration of the repository.
+fn mark(common: &str) -> Option<String> {
     let text = std::fs::read_to_string(format!("{common}/config")).unwrap_or_default();
-    if worktree::config_value(&text, "dcforge", "tasks").is_none() {
+    worktree::config_value(&text, "dcforge", "tasks")
+}
+
+fn unmark(root: &str, common: &str) -> Result<()> {
+    if mark(common).is_none() {
         return Ok(());
     }
     git_config(root, &["--unset-all", "dcforge.tasks"], &Log::silent())
@@ -486,7 +518,13 @@ mod tests {
         }
         assert_eq!(setup.repo("t").tools, ["claude", "codex"]);
         assert_eq!(setup.list().lines().count(), 2);
-        let disable = |name, tool| setup.records.disable(&setup.path(name), tool).unwrap();
+        // Whether another repository still uses the tool.
+        let disable = |name: &str, tool: &str| {
+            let path = setup.path(name);
+            setup.records.disable(&path, tool).unwrap();
+            let state = setup.records.state(&path).unwrap();
+            state.elsewhere.iter().any(|t| t == tool)
+        };
         assert!(disable("t", "codex"));
         assert_eq!(setup.repo("main").tools, ["claude"]);
         assert!(!disable("main", "claude"));

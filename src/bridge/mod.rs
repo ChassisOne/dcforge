@@ -9,11 +9,12 @@ mod codex;
 mod daemon;
 pub mod place;
 mod pool;
-mod protocol;
+pub mod protocol;
 mod session;
 pub mod settings;
 
 use crate::error::{Error, Result};
+use crate::integrate::repos::Repo;
 use crate::options::Args;
 use crate::paths;
 use protocol::Request;
@@ -69,6 +70,11 @@ pub fn run_codex(command: &str) -> ExitCode {
 /// `dcforge hook codex`.
 pub fn run_codex_hook() -> ExitCode {
     session::run_codex_hook()
+}
+
+/// Why the environment of the folder needs the user, who has to approve its configuration.
+pub fn approval_hint(folder: &str, repo: &Repo) -> Option<String> {
+    session::hint(folder, repo)
 }
 
 /// `dcforge daemon`.

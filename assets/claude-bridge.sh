@@ -1,5 +1,5 @@
 #!/bin/sh
-# Claude Code runs all its commands through this. 'dcforge integrate claude' writes it, and
+# Claude Code runs all its commands through this, and its hooks for dcforge. 'dcforge integrate claude' writes it, and
 # 'dcforge integrate claude --remove' removes it.
 #
 # Only commands of repositories with task environments need dcforge. If it is missing, those of
@@ -8,6 +8,13 @@ dcforge=@DCFORGE@
 enabled=@ENABLED@
 line=$1
 
+case $line in
+session-start | session-end)
+    # The hooks of dcforge itself.
+    [ ! -x "$dcforge" ] || exec "$dcforge" hook claude "$line"
+    line='shell-snapshots/'
+    ;;
+esac
 if [ -x "$dcforge" ]; then
     exec "$dcforge" bridge claude -- "$line"
 fi
@@ -25,6 +32,7 @@ fi
 
 name=
 case $line in
+shell-snapshots/) exit 0 ;;
 "source "*/shell-snapshots/snapshot-*)
     name=${line#*/shell-snapshots/snapshot-}
     name=${name%%-*}

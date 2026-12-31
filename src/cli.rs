@@ -5,6 +5,7 @@ use crate::collection::Kind;
 use crate::config::{Config, Location, WorkspaceConfig};
 use crate::docker::Docker;
 use crate::error::{Error, Result};
+use crate::integrate;
 use crate::js::{stringify, Obj};
 use crate::log::{Level, Log};
 use crate::options::{self, Args};
@@ -681,6 +682,7 @@ pub fn main(args: Vec<String>) -> ExitCode {
             }
             None => return usage_error(command.name, "The shell must be bash, zsh or fish."),
         },
+        name if name.starts_with("integrate ") => Ok(integrate::run(&args)),
         "port-forward" => Ok(run_port_forward(&args, positionals)),
         name if name.starts_with("task ") => Ok(task::cli::run(&args, positionals)),
         _ => Ok(run_exec(&args, positionals)),

@@ -166,6 +166,8 @@ mod tests {
         assert_eq!(complete(&["tas"]), ["task"]);
         assert_eq!(complete(&["task", "res"]), ["resume"]);
         assert_eq!(complete(&["task", "gc", "--dry"]), ["--dry-run"]);
+        assert_eq!(complete(&["integrate", "cl"]), ["claude"]);
+        assert_eq!(complete(&["integrate", "claude", "--rem"]), ["--remove"]);
         assert_eq!(complete(&["down", "--build-n"]), [""]);
     }
 

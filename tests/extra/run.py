@@ -63,7 +63,8 @@ class Case:
         self.ws = os.path.join(self.folder, f"x-{self.name}")  # Compose projects are named after it.
         self.workspaces = []  # Others that the test uses.
         # Not those of the user.
-        self.env = {**os.environ, "DCFORGE_RUN_DIR": os.path.join(self.folder, "run"), "DCFORGE_CONFIG_DIR": os.path.join(self.folder, "config")}
+        self.env = {**os.environ, "DCFORGE_RUN_DIR": os.path.join(self.folder, "run"), "DCFORGE_CONFIG_DIR": os.path.join(self.folder, "config"),
+                    "CLAUDE_CONFIG_DIR": os.path.join(self.folder, "claude"), "CODEX_HOME": os.path.join(self.folder, "codex")}
         for name in ["DCFORGE_AGENT", "CLAUDECODE", "CODEX_THREAD_ID", "CODEX_SANDBOX"]:  # An agent can run the tests.
             self.env.pop(name, None)
         self.base = ("localhost/" if self.podman else "") + BASE
