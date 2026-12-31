@@ -3,6 +3,7 @@
 //! So environments are only created on their own if the user has run `task up` with the same.
 
 use super::Task;
+use crate::bridge::place::AGENT_VARIABLE;
 use crate::bridge::{self, settings};
 use crate::compose::Project;
 use crate::docker::Docker;
@@ -31,7 +32,7 @@ const COMPOSE_VALUES: &str = "the values of variables in the Docker Compose file
 /// Whether an agent runs this.
 pub fn is_agent() -> bool {
     const VARIABLES: [&str; 4] = [
-        "DCFORGE_AGENT",
+        AGENT_VARIABLE,
         "CLAUDECODE",
         "CODEX_THREAD_ID",
         "CODEX_SANDBOX",
@@ -68,9 +69,8 @@ pub fn fingerprint(task: &Task, docker: &Docker) -> Result<Fingerprint> {
     let location = task.location();
     let loaded = location.load()?.ok_or_else(|| location.not_found())?;
     let config = &loaded.config.config;
-    let root = worktree::repository(&task.workspace).map(|(root, _)| root);
     let mut collector = Collector {
-        root: root.unwrap_or_else(|| task.workspace.clone()),
+        root: root(task),
         workspace: task.workspace.clone(),
         entries: BTreeMap::new(),
     };
@@ -110,6 +110,24 @@ struct Collector {
     entries: BTreeMap<String, String>,
 }
 
+fn is_not_git(path: &str) -> bool {
+    path != ".git" && !path.starts_with(".git/")
+}
+
+/// The entry for a mounted path in the repository.
+fn mounted_path(path: &str, root: &str) -> Option<(String, String)> {
+    let name = worktree::strip_folder(path, root)?;
+    if name.is_empty() || !is_not_git(name) {
+        return None;
+    }
+    let real = real_path(path);
+    let value = match worktree::strip_folder(&real, &real_path(root)) {
+        Some(inside) => format!("inside {inside}"),
+        None => real,
+    };
+    Some((format!("the mounted path {name}"), value))
+}
+
 fn hash(content: &[u8]) -> String {
     format!("{:x}", Sha256::digest(content))
 }
@@ -121,8 +139,7 @@ impl Collector {
     }
 
     fn is_inside(&self, path: &str) -> bool {
-        let inside = worktree::strip_folder(path, &self.root);
-        inside.is_some_and(|p| p != ".git" && !p.starts_with(".git/"))
+        worktree::strip_folder(path, &self.root).is_some_and(is_not_git)
     }
 
     /// Returns its content.
@@ -136,19 +153,7 @@ impl Collector {
 
     /// A path of the host that containers get. Links in the workspace can lead anywhere.
     fn mounted(&mut self, path: &str) {
-        if !self.is_inside(path) {
-            return;
-        }
-        let real = real_path(path);
-        let value = match worktree::strip_folder(&real, &real_path(&self.root)) {
-            Some(inside) => format!("inside {inside}"),
-            None => real,
-        };
-        let name = match self.name(path) {
-            name if name.is_empty() => return,
-            name => format!("the mounted path {name}"),
-        };
-        self.entries.insert(name, value);
+        self.entries.extend(mounted_path(path, &self.root));
     }
 
     /// The Features in the workspace.
@@ -307,6 +312,36 @@ impl Collector {
         Ok(())
     }
 
+    /// The files that a pattern stands for, or those in a folder that a program gets.
+    fn expanded(&self, word: &str, words: &[&str], bases: &[String]) -> Vec<String> {
+        // They only need the folder, or files that `tool_files` knows.
+        let is_tool = |w: &&str| !tool_files(paths::basename(w)).is_empty();
+        let takes_folder = matches!(words.first(), Some(&("cd" | "pushd" | "git")));
+        let is_pattern = |part: &str| part.contains(['*', '?', '[']);
+        let mut found = Vec::new();
+        for base in bases {
+            let mut paths = vec![base.clone()];
+            for part in word.split('/').filter(|p| !p.is_empty()) {
+                paths = if is_pattern(part) {
+                    paths.iter().flat_map(|p| files_in(p)).collect()
+                } else {
+                    let next = paths.iter().map(|p| paths::resolve(p, part));
+                    next.filter(|p| Path::new(p).exists()).collect()
+                };
+                paths.truncate(MAX_FILES * 5);
+            }
+            if !is_pattern(word) {
+                paths.retain(|p| !bases.contains(p));
+                if takes_folder || words.iter().any(is_tool) {
+                    continue;
+                }
+                paths = paths.iter().flat_map(|p| files_in(p)).collect();
+            }
+            found.extend(paths.into_iter().filter(|p| self.is_inside(p)));
+        }
+        found
+    }
+
     fn segment(
         &mut self,
         segment: &str,
@@ -320,6 +355,7 @@ impl Collector {
         let bases = folders.clone();
         let mut found = Vec::new();
         for word in &words {
+            found.extend(self.expanded(word, &words, &bases));
             // For example of `"$folder"/a.sh`.
             let after = word.split_once('/').map(|(_, after)| after);
             for path in [Some(*word), after].into_iter().flatten() {
@@ -376,6 +412,14 @@ impl Collector {
             }
         }
     }
+}
+
+/// The files of the folder.
+fn files_in(folder: &str) -> Vec<String> {
+    let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
+    entries
+        .map(|e| e.path().to_string_lossy().into_owned())
+        .collect()
 }
 
 struct Script {
@@ -539,14 +583,25 @@ enum Approval {
     Never,
 }
 
+/// Docker follows links again at each start of a container. Returns a mount of a stopped one that
+/// now leads out of the workspace, which is not approved.
+pub fn changed_mount(task: &Task, container: &Value) -> Result<Option<String>> {
+    records()?.changed_mount(task, container)
+}
+
+/// For the user, about names of what changed.
+pub fn changed_text(names: &[String]) -> String {
+    format!(
+        "The dev container configuration changed since you last approved it: {}.",
+        names.join(", ")
+    )
+}
+
 /// For the user, about a configuration that is not approved.
 pub fn hint(task: &Task, now: &Result<Fingerprint>) -> Option<String> {
     let why = match now.as_ref().map(|now| check(task, now)) {
         Ok(Ok(Approval::Approved)) => return None,
-        Ok(Ok(Approval::Changed(names))) => format!(
-            "The dev container configuration changed since you last approved it: {}.",
-            names.join(", ")
-        ),
+        Ok(Ok(Approval::Changed(names))) => changed_text(&names),
         Ok(Ok(Approval::Never)) => {
             "You have not approved the dev container configuration of this repository yet.".into()
         }
@@ -633,8 +688,7 @@ impl Guard {
     }
 
     fn config_name(&self) -> String {
-        let root = worktree::repository(&self.task.workspace).map(|(root, _)| root);
-        let root = root.unwrap_or_else(|| self.task.workspace.clone());
+        let root = root(&self.task);
         let inside = worktree::strip_folder(&self.task.config, &root);
         inside.unwrap_or(&self.task.config).to_owned()
     }
@@ -680,6 +734,30 @@ impl Records {
         })
     }
 
+    fn changed_mount(&self, task: &Task, container: &Value) -> Result<Option<String>> {
+        let root = root(task);
+        let mounts = container["Mounts"].as_array().into_iter().flatten();
+        let mounts = mounts.filter(|m| m["Type"] == "bind");
+        let sources = mounts.filter_map(|m| m["Source"].as_str());
+        // Docker Desktop has it at another path.
+        let sources = sources.map(|s| s.strip_prefix("/host_mnt").unwrap_or(s));
+        let changed = |source: &str| {
+            let (name, value) = mounted_path(source, &root)?;
+            let inside = value.strip_prefix("inside ");
+            (!inside.is_some_and(is_not_git)).then_some((name, value))
+        };
+        let changed: Vec<_> = sources.filter_map(changed).collect();
+        if changed.is_empty() {
+            return Ok(None);
+        }
+        let repos = self.read()?;
+        let known = repos.get(&key(task)).and_then(Value::as_array);
+        let known: Vec<_> = known.into_iter().flatten().collect();
+        let is_known = |(name, value): &(String, String)| known.iter().any(|k| k[name] == **value);
+        let mut unknown = changed.into_iter().filter(|c| !is_known(c));
+        Ok(unknown.next().map(|(name, _)| name))
+    }
+
     fn approve(&self, task: &Task, now: &Fingerprint) -> Result<()> {
         let path = self.path();
         let _lock = settings::lock(&path)?;
@@ -693,6 +771,12 @@ impl Records {
         }
         settings::write(&path, "repos", repos)
     }
+}
+
+/// The folder of the repository or worktree.
+fn root(task: &Task) -> String {
+    let root = worktree::repository(&task.workspace).map(|(root, _)| root);
+    root.unwrap_or_else(|| task.workspace.clone())
 }
 
 /// All worktrees of a repository share what is approved.
@@ -950,6 +1034,70 @@ mod tests {
         );
         assert_eq!(setup.changes(".env", "touch x"), [".env"]);
         assert_eq!(setup.changes(".env.b", "touch x"), [".env.b"]);
+    }
+
+    /// The command runs what is in a folder, without its name.
+    #[test]
+    fn covers_folders_of_scripts() {
+        for command in [
+            "for f in .devcontainer/init.d/*.sh; do sh \"$f\"; done",
+            "run-parts .devcontainer/init.d",
+        ] {
+            let config = json!({"image": "a", "initializeCommand": command}).to_string();
+            let setup = Setup::new(&[
+                (FILE, &config),
+                (".devcontainer/init.d/a.sh", "sh lib/b\n"),
+                ("lib/b", ""),
+            ]);
+            for name in [
+                ".devcontainer/init.d/a.sh",
+                ".devcontainer/init.d/new.sh",
+                "lib/b",
+            ] {
+                let changes = setup.changes(name, "x");
+                assert!(changes.contains(&name.to_owned()), "{command}: {changes:?}");
+            }
+            assert_eq!(setup.changes("lib/c", "x"), [""; 0]);
+        }
+        let config = json!({"image": "a", "initializeCommand": "sh scripts/*/run"}).to_string();
+        let setup = Setup::new(&[(FILE, &config), ("scripts/a/run", "")]);
+        assert_eq!(setup.changes("scripts/b/run", "x"), ["scripts/b/run"]);
+    }
+
+    #[test]
+    fn changed_mounts_of_containers() {
+        let setup = Setup::new(&[
+            (
+                FILE,
+                r#"{"image": "a", "mounts": ["source=${localWorkspaceFolder}/data,target=/data,type=bind"]}"#,
+            ),
+            ("data/x", ""),
+            ("other/x", ""),
+            (".git/config", ""),
+        ]);
+        let task = Task::resolve(&setup.path(""), None).unwrap();
+        let records = Records {
+            folder: setup.root.clone(),
+        };
+        let details = json!({"Mounts": [
+            {"Type": "bind", "Source": task.workspace}, {"Type": "volume", "Source": "/x"},
+            {"Type": "bind", "Source": "/etc"}, {"Type": "bind", "Source": setup.path("data")},
+        ]});
+        let changed = || records.changed_mount(&task, &details).unwrap();
+        assert_eq!(changed(), None);
+        let link = |target: &str| {
+            let _ = std::fs::remove_dir_all(setup.path("data"));
+            let _ = std::fs::remove_file(setup.path("data"));
+            std::os::unix::fs::symlink(target, setup.path("data")).unwrap();
+        };
+        link("other");
+        assert_eq!(changed(), None);
+        for target in ["/etc", ".git"] {
+            link(target);
+            assert_eq!(changed().as_deref(), Some("the mounted path data"));
+        }
+        records.approve(&task, &setup.fingerprint()).unwrap();
+        assert_eq!(changed(), None);
     }
 
     #[test]

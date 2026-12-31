@@ -205,7 +205,16 @@ pub fn check(docker: &Docker, container: &Value, last: &mut Option<State>) -> Op
         }
     }
     *last = Some((started, now));
-    None
+    planted(&files)
+}
+
+/// A file that containers can create, and that leads Git on the host to another repository. Git
+/// itself only has it in the folders of linked worktrees.
+fn planted(files: &[Guarded]) -> Option<String> {
+    let folders = files.iter().filter_map(|f| f.source.strip_suffix("/hooks"));
+    let mut files = folders.map(|folder| format!("{folder}/commondir"));
+    let file = files.find(|f| std::fs::symlink_metadata(f).is_ok())?;
+    Some(format!("'{file}' makes Git on this computer use another repository, whose configuration can run commands. Git does not create it there. Remove it, and look at what created it."))
 }
 
 /// The container only gets its mounts back when it starts, which would end what runs in it.

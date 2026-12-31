@@ -1229,6 +1229,45 @@ def test_task_approval_exec_paused(t):
     assert CHANGED in result.err and not os.path.exists(planted), result.err
 
 
+def test_task_approval_mount_link(t):
+    """Docker follows a link that replaced a mounted folder at the next start."""
+    secret = os.path.join(t.folder, "secret")
+    t.write({"data/x": "data", f"{secret}/x": "secret"})
+    t.image(mounts=["source=${localWorkspaceFolder}/data,target=/data,type=bind"])
+    up = in_terminal(t, "task up").ok().json
+    t.cli("task pause").ok()
+    os.rename(f"{t.ws}/data", f"{t.ws}/old")
+    os.symlink(secret, f"{t.ws}/data")
+    for command in [["task up", "--if-approved"], ["task exec", "--", "cat", "/data/x"], ["task resume"]]:
+        result = t.cli(*command)
+        assert result.code == 1 and CHANGED + "the mounted path data" in result.err, vars(result)
+        assert status(t, up["containerId"]) == "exited"
+    in_terminal(t, "task up").ok()
+    assert task_exec(t, t.ws, "cat /data/x") == "secret"
+
+
+def test_task_agent_cannot_remove(t):
+    """The bridge sets the variable for what agents run on the host."""
+    t.image()
+    up = t.cli("task up").ok().json
+    for command, *args in [["task rm"], ["task pause"], ["task gc", "--dry-run"]]:
+        result = t.cli(command, *args, ws=False if command == "task gc" else None, env={"DCFORGE_AGENT": "1"})
+        assert result.code == 1 and f"Agents can't run 'dcforge {command}'" in result.err, vars(result)
+    assert status(t, up["containerId"]) == "running"
+
+
+def test_task_planted_commondir(t):
+    """Git on the host would use the repository that it names."""
+    main = git_view_case(t)
+    assert "commondir" not in t.cli("task exec", "--", "true").ok().err
+    result = t.cli("task exec", "--", "sh", "-c", "echo x > /.dcforge/packed/info/attributes")
+    assert result.code and "ead-only" in result.err, result.err
+    t.write({f"{main}/.git/commondir": "../x\n"})
+    result = t.cli("task exec", "--", "true").ok()
+    assert f"{os.path.realpath(main)}/.git/commondir" in result.err and "Remove it" in result.err, result.err
+    os.remove(f"{main}/.git/commondir")
+
+
 def test_task_approval_command_creates_files(t):
     """What the approved command itself creates doesn't need another approval."""
     command = "test -f .devcontainer/.env || echo WHERE=one > .devcontainer/.env; ./write.sh"

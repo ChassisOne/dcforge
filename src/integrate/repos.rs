@@ -130,7 +130,26 @@ impl Records {
                 (false, None) => continue,
             };
         }
-        Enabled::No
+        match self.owner(folder) {
+            Some(common) => Enabled::Broken(format!("This folder belongs to a repository with task environments, but its '{common}' was moved or replaced. Put it back, or run 'dcforge integrate --remove'.")),
+            None => Enabled::No,
+        }
+    }
+
+    /// The `.git` folder that should be there according to the records. Containers with a main
+    /// checkout can move it.
+    fn owner(&self, folder: &str) -> Option<String> {
+        let list = std::fs::read_to_string(self.path(LIST)).ok()?;
+        let pointer = |folder: &Path| std::fs::read_to_string(folder.join(".git")).ok();
+        let pointers: Vec<_> = Path::new(folder).ancestors().filter_map(pointer).collect();
+        let is_owner = |common: &&str| {
+            let main = common.strip_suffix("/.git");
+            // That of a linked worktree.
+            let data = format!("gitdir: {common}/worktrees/");
+            main.is_some_and(|main| Path::new(folder).starts_with(main))
+                || pointers.iter().any(|p| p.starts_with(&data))
+        };
+        list.lines().find(is_owner).map(str::to_owned)
     }
 
     fn enable(&self, folder: &str, tool: &str, docker: &Docker) -> Result<()> {
@@ -155,8 +174,17 @@ impl Records {
 
     fn disable(&self, folder: &str, tool: &str) -> Result<bool> {
         let _lock = settings::lock(&self.path(FILE))?;
-        let (root, common) = repository(folder)?;
         let mut repos = self.read()?;
+        let found = repository(folder);
+        let is_known = |(_, common): &(String, String)| repos.contains_key(common);
+        let owner = || {
+            let real = std::fs::canonicalize(folder).ok()?;
+            Some((folder.to_owned(), self.owner(&real.to_string_lossy())?))
+        };
+        let (root, common) = match found {
+            Ok(found) if is_known(&found) => found,
+            found => owner().map_or(found, Ok)?,
+        };
         if let Some(old) = repos.get(&common) {
             let mut repo = Repo::from_json(&root, &common, old);
             repo.tools.retain(|t| t != tool);
@@ -384,6 +412,33 @@ mod tests {
     fn neither_is_not_enabled() {
         let setup = Setup::new();
         for name in ["main", "t", "other", "none"] {
+            assert!(matches!(setup.enabled(name), Enabled::No), "{name}");
+        }
+    }
+
+    /// A container with a main checkout can move or replace its `.git`.
+    #[test]
+    fn moved_git_folder_is_broken() {
+        let setup = Setup::new();
+        setup.enable("main", "claude");
+        std::fs::create_dir(setup.path("main/sub")).unwrap();
+        std::fs::rename(setup.path("main/.git"), setup.path("main/.git-x")).unwrap();
+        for name in ["main", "main/sub", "t"] {
+            assert!(
+                setup.broken(name).contains(&setup.path("main/.git")),
+                "{name}"
+            );
+        }
+        setup.git(&["init", "-q", "main/new"]);
+        std::fs::write(setup.path("main/.git"), "gitdir: new/.git\n").unwrap();
+        setup.broken("main/sub");
+        assert!(matches!(setup.enabled("other"), Enabled::No));
+        // The user can still remove it.
+        setup
+            .records
+            .disable(&setup.path("main/sub"), "claude")
+            .unwrap();
+        for name in ["main", "t"] {
             assert!(matches!(setup.enabled(name), Enabled::No), "{name}");
         }
     }

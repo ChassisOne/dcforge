@@ -3,6 +3,8 @@
 
 use crate::js::{str_list, Obj};
 
+/// Set for what agents run on the host.
+pub const AGENT_VARIABLE: &str = "DCFORGE_AGENT";
 /// Of dev containers, with the list as JSON.
 pub const HOST_COMMANDS_LABEL: &str = "dev.dcforge.hostCommands";
 pub const DEFAULT_HOST_COMMANDS: &[&str] = &[
@@ -245,7 +247,9 @@ impl Rules<'_> {
             return Ok(if is_empty { Kind::Other } else { Kind::Neutral });
         };
         if is_dcforge(name) {
-            let is_plain = command.len() == words.len() || words[0] == "time";
+            // Variables could remove what tells dcforge that this is an agent.
+            let prefix = &words[..words.len() - command.len()];
+            let is_plain = matches!(prefix, [] | ["time"] | ["time", "-p"]);
             if name != "dcforge" || !is_plain || !is_allowed(&command[1..]) {
                 return Err(agent_refusal(command));
             }
@@ -277,7 +281,10 @@ impl Rules<'_> {
             let mut command = command.iter();
             words.all(|w| command.next() == Some(&w))
         };
-        self.host.iter().find(is_start).cloned()
+        let found = self.host.iter().find(is_start)?;
+        // It runs a command of the workspace.
+        let is_foreach = command.starts_with(&["git", "submodule"]) && command.contains(&"foreach");
+        (!is_foreach || found.contains("foreach")).then(|| found.clone())
     }
 
     /// A command of the host anywhere in the list.
@@ -351,7 +358,7 @@ fn refusal(host: &str) -> String {
     format!("dcforge: '{host}' runs on this computer and the rest in the container, and this command can't be split. The command did not run. Run them as separate commands.")
 }
 
-fn agent_refusal(command: &[&str]) -> String {
+pub fn agent_refusal(command: &[&str]) -> String {
     let name = dcforge_name(command);
     if DCFORGE_COMMANDS.contains(&name.trim_start_matches("dcforge ")) {
         return format!("dcforge: Agents can only run '{name}' without other options and variables. The command did not run. Ask the user to run it in a terminal.");
@@ -935,7 +942,7 @@ mod tests {
         "git add -A && git commit -m \"$(cat <<'EOF'\nfix: git push isn't run (yet)\nEOF\n)\"";
     const PR: &str =
         "gh pr create --title x --body \"$(cat <<'EOF'\nRun `npm test` && enjoy\nEOF\n)\"";
-    const CASES: [(&str, &str); 73] = [
+    const CASES: [(&str, &str); 76] = [
         ("cargo test", "container"),
         ("git commit -am x", "container"),
         ("git push -u origin HEAD", "host"),
@@ -1019,6 +1026,10 @@ mod tests {
         ("dcforge task up && cargo test", "host container"),
         ("dcforge task ports --json | jq .", "host"),
         ("target/debug/dcforge task gc", "container"),
+        // It runs a command of the workspace.
+        ("git submodule foreach 'npm ci'", "container"),
+        ("git submodule --quiet foreach npm ci", "container"),
+        ("git submodule update", "host"),
     ];
 
     fn defaults() -> Vec<String> {
@@ -1119,6 +1130,8 @@ mod tests {
             "dcforge task list --json",
             "dcforge doctor",
             "dcforge --version",
+            "time dcforge task up",
+            "time -p dcforge task up",
             "dcforge task gc --help",
             "dcforge task up --log-level debug --log-format=json",
         ] {
@@ -1148,6 +1161,9 @@ mod tests {
             "\"dcforge\" task gc",
             "dcf\\orge task gc",
             "command dcforge task gc",
+            "time DCFORGE_AGENT= dcforge task up",
+            "time env -u DCFORGE_AGENT dcforge task up",
+            "time -p A=b dcforge task up",
         ] {
             for list in [defaults(), vec!["dcforge".into()], Vec::new()] {
                 assert!(matches!(place(no, &list), Place::Refuse(_)), "{no}");

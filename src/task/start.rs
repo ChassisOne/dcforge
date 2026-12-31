@@ -1,7 +1,7 @@
 //! Starts the environment of a task from what Docker knows about it, without its configuration:
 //! somebody else can have changed that in the meantime.
 
-use super::{git_view, workspace, Task, TASK_LABEL, WORKSPACE_LABEL};
+use super::{approval, git_view, workspace, Task, TASK_LABEL, WORKSPACE_LABEL};
 use crate::cli::Found;
 use crate::compose::PROJECT_LABEL;
 use crate::config::{Config, WorkspaceConfig};
@@ -82,6 +82,13 @@ pub fn start_existing(task: &Task, docker: &Docker) -> Result<Value> {
     workspace::check_schema(&dev)?;
     if is_running(&dev) {
         return Ok(dev);
+    }
+    for container in containers.iter().chain([&dev]).filter(|c| !is_running(c)) {
+        if let Some(name) = approval::changed_mount(task, container)? {
+            let text = approval::changed_text(&[name]);
+            let text = format!("{text} Review it, then run 'dcforge task up' in a terminal.");
+            return Err(Error::described(text));
+        }
     }
     git_view::update(&task.workspace)?;
     start_services(&containers, docker)?;

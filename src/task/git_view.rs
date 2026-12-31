@@ -82,8 +82,9 @@ pub fn git_view(workspace_root: &str, mounts: &[Mount]) -> Result<Option<Vec<Mou
         mount(&common, PACKED.into(), false),
     ];
     let mut over_packed: Vec<_> = folders.iter().filter(|(_, ro)| *ro).map(|f| f.0).collect();
+    // Files only if Git on the host rarely replaces them: each time needs another mount.
     over_packed.extend(
-        ["config"]
+        ["config", "config.worktree", "info"]
             .iter()
             .filter(|f| exists(&format!("{common}/{f}"))),
     );
@@ -293,6 +294,7 @@ mod tests {
             mount(&git("/hooks"), "/.dcforge/packed/hooks", true),
             mount(&git("/worktrees"), "/.dcforge/packed/worktrees", true),
             mount(&git("/config"), "/.dcforge/packed/config", true),
+            mount(&git("/info"), "/.dcforge/packed/info", true),
             mount(&format!("{}/dcforge", r.own), &r.common, true),
             mount(&git("/objects"), &git("/objects"), false),
             mount(&git("/refs"), &git("/refs"), false),

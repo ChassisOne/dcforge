@@ -4,6 +4,7 @@ use super::approval::{self, Guard};
 use super::start::start_existing;
 use super::state::{self, TaskState};
 use super::{git_view, ports, protect, workspace, Task, TaskLock, TASK_LABEL, WORKSPACE_LABEL};
+use crate::bridge::place::{self, AGENT_VARIABLE};
 use crate::cli::{
     exec_exit_code, exit_code, fail, log_error, log_start, print_result, result, up_options, Found,
 };
@@ -30,7 +31,16 @@ pub fn run(args: &Args, positionals: &[String]) -> ExitCode {
             return fail(&args.log(&Obj::new()), &Error::described(text));
         }
     }
-    match args.command() {
+    let command = args.command();
+    let is_harmful = matches!(command, "task pause" | "task rm" | "task gc");
+    if is_harmful && std::env::var_os(AGENT_VARIABLE).is_some_and(|v| !v.is_empty()) {
+        // Another command of the host can have started it.
+        let mut words = vec!["dcforge"];
+        words.extend(command.split(' '));
+        let text = place::agent_refusal(&words);
+        return fail(&args.log(&Obj::new()), &Error::described(text));
+    }
+    match command {
         "task up" => run_up(args, false),
         "task resume" => run_up(args, true),
         "task ports" => run_ports(args),
