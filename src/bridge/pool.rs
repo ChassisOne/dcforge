@@ -30,14 +30,15 @@ eval "$s""#;
 pub struct Template {
     program: OsString,
     args: Vec<OsString>,
-    env: Vec<(OsString, OsString)>,
+    /// Those without a value are removed.
+    env: Vec<(OsString, Option<OsString>)>,
     cwd: String,
 }
 
 impl Template {
     pub fn new(command: &Command, cwd: &str) -> Self {
         let env = command.get_envs();
-        let env = env.filter_map(|(k, v)| Some((k.to_owned(), v?.to_owned())));
+        let env = env.map(|(k, v)| (k.to_owned(), v.map(ToOwned::to_owned)));
         Template {
             program: command.get_program().to_owned(),
             args: command.get_args().map(ToOwned::to_owned).collect(),
@@ -52,7 +53,12 @@ impl Template {
         command
             .args(&self.args)
             .args(["sh", "-c", LAUNCH, "sh", script]);
-        command.envs(self.env.iter().map(|(k, v)| (k, v)));
+        for (name, value) in &self.env {
+            match value {
+                Some(value) => command.env(name, value),
+                None => command.env_remove(name),
+            };
+        }
         command.current_dir(&self.cwd);
         command
     }

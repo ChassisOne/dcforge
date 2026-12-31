@@ -20,6 +20,8 @@ pub struct Docker {
     pub path: String,
     /// Global arguments, inserted before every subcommand.
     pub args: Vec<String>,
+    /// Variables for the CLI and Docker Compose. Those without a value are removed.
+    pub env: Vec<(&'static str, Option<String>)>,
     /// Working directory for the CLI.
     pub cwd: String,
     pub log: Log,
@@ -53,6 +55,12 @@ impl Docker {
     pub fn program(&self, path: &str, args: &[String]) -> Command {
         let mut cmd = Command::new(path);
         cmd.args(args);
+        for (name, value) in &self.env {
+            match value {
+                Some(value) => cmd.env(name, value),
+                None => cmd.env_remove(name),
+            };
+        }
         if Path::new(&self.cwd).is_dir() {
             cmd.current_dir(&self.cwd);
         }

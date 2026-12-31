@@ -24,6 +24,7 @@ mod features;
 mod hint;
 mod host_share;
 mod http;
+mod integrate;
 mod js;
 mod jsonc;
 mod lifecycle;

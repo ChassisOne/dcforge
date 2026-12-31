@@ -1167,6 +1167,7 @@ impl Args {
         Docker {
             path: self.text("docker-path").unwrap_or_else(|| "docker".into()),
             args: self.list("docker-arg"),
+            env: Vec::new(),
             cwd: location.workspace_folder.clone().unwrap_or_else(paths::cwd),
             log: self.log(secrets),
             compose_path: self

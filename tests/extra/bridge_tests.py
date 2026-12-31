@@ -23,7 +23,19 @@ NO_ENVIRONMENT = "This worktree has no task environment. The command did not run
 
 def enable(t, folder=None):
     """What `integrate` does for a repository."""
-    on_host(folder or t.ws, t, "config", "dcforge.tasks", "true")
+    folder = folder or t.ws
+    on_host(folder, t, "config", "dcforge.tasks", "true")
+    record(t, folder)
+
+
+def record(t, *folders, **settings):
+    """The records of the computer for these repositories."""
+    commons = [on_host(f, t, "rev-parse", "--path-format=absolute", "--git-common-dir").strip() for f in folders]
+    commons = [os.path.realpath(c) for c in commons]
+    repo = {"tools": ["claude"], "dockerPath": t.options.docker_path, "dockerHost": None, "dockerContext": None, **settings}
+    config = t.env["DCFORGE_CONFIG_DIR"]
+    t.write({f"{config}/repos.json": {"version": 1, "repos": {c: repo for c in commons}},
+             f"{config}/enabled": "".join(f"{c}\n" for c in commons)})
 
 
 def ready(t, configure=None, **config):
@@ -199,6 +211,40 @@ def test_channel_never_creates(t):
     did_not_run(result)
     assert NO_ENVIRONMENT in result.err, result.err
     assert not os.path.exists(f"{t.folder}/planted") and not os.path.exists(f"{t.ws}/no") and t.containers() == []
+
+
+def test_channel_marker_only(t):
+    """A sandbox can write the mark of a repository that the user didn't integrate."""
+    repository(t)
+    t.image()
+    up = t.cli("task up").ok().json
+    t.cli("task pause").ok()
+    on_host(t.ws, t, "config", "dcforge.tasks", "true")
+    result = channel(t, "touch no")
+    did_not_run(result)
+    assert "not integrated on this computer" in result.err, result.err
+    assert not os.path.exists(f"{t.ws}/no") and not t.inspect(up["containerId"])["State"]["Running"]
+
+
+def test_channel_marker_removed(t):
+    ready(t)
+    channel(t, "true").ok()
+    on_host(t.ws, t, "config", "--unset", "dcforge.tasks")
+    result = channel(t, "touch no")
+    did_not_run(result)
+    assert "dcforge.tasks is missing" in result.err and not os.path.exists(f"{t.ws}/no"), result.err
+
+
+def test_channel_docker_settings(t):
+    """The daemon uses the Docker of the record, and hears of changes."""
+    ready(t)
+    channel(t, "true").ok()
+    record(t, t.ws, dockerHost="unix:///dcforge-x-none.sock")
+    result = channel(t, "touch no")
+    did_not_run(result)
+    assert "dcforge-x-none.sock" in result.err and not os.path.exists(f"{t.ws}/no"), result.err
+    record(t, t.ws)
+    channel(t, "true").ok()
 
 
 def test_channel_tty(t):

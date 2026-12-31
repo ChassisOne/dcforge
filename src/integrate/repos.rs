@@ -1,0 +1,536 @@
+//! Which repositories use task environments. That needs a mark in Git's configuration and a record
+//! on this computer. Sandboxes of agents can change the mark, but not the record, so a changed mark
+//! is an error and never a reason to run commands on the host.
+
+use crate::bridge;
+use crate::docker::Docker;
+use crate::error::{Error, Result};
+use crate::js::{str_list, Obj};
+use crate::log::Log;
+use crate::{paths, process, worktree};
+use serde_json::{json, Value};
+use std::fs::File;
+use std::os::fd::AsRawFd;
+use std::path::Path;
+use std::process::Command;
+
+const FILE: &str = "repos.json";
+/// The `.git` folders, one in each line, for scripts that can't read JSON.
+const LIST: &str = "enabled";
+const VERSION: u64 = 1;
+
+#[derive(Debug)]
+pub enum Enabled {
+    No,
+    Yes(Repo),
+    /// For the user.
+    Broken(String),
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Repo {
+    /// The folder of the repository or linked worktree.
+    pub root: String,
+    /// The `.git` folder that all worktrees share.
+    pub common_dir: String,
+    pub tools: Vec<String>,
+    pub docker_path: Option<String>,
+    pub docker_host: Option<String>,
+    pub docker_context: Option<String>,
+}
+
+impl Repo {
+    /// The variables for the same Docker as when the repository was enabled.
+    pub fn docker_env(&self) -> Vec<(&'static str, Option<String>)> {
+        if self.docker_host.is_none() && self.docker_context.is_none() {
+            return Vec::new();
+        }
+        vec![
+            ("DOCKER_HOST", self.docker_host.clone()),
+            ("DOCKER_CONTEXT", self.docker_context.clone()),
+        ]
+    }
+
+    fn from_json(root: &str, common_dir: &str, value: &Value) -> Self {
+        let text = |name: &str| value[name].as_str().map(str::to_owned);
+        Repo {
+            root: root.to_owned(),
+            common_dir: common_dir.to_owned(),
+            tools: str_list(value.get("tools")),
+            docker_path: text("dockerPath"),
+            docker_host: text("dockerHost"),
+            docker_context: text("dockerContext"),
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "tools": self.tools,
+            "dockerPath": self.docker_path,
+            "dockerHost": self.docker_host,
+            "dockerContext": self.docker_context,
+        })
+    }
+}
+
+/// For a folder in a repository. A repository in another one, such as a submodule, that is not
+/// enabled itself belongs to the one around it.
+pub fn enabled(folder: &str) -> Enabled {
+    match bridge::config_dir() {
+        Ok(config) => Records::new(config).enabled(folder),
+        Err(e) => Enabled::Broken(e.to_string()),
+    }
+}
+
+#[allow(dead_code)] // Until there is `dcforge integrate`.
+pub fn enable(folder: &str, tool: &str, docker: &Docker) -> Result<()> {
+    Records::new(bridge::config_dir()?).enable(folder, tool, docker)
+}
+
+/// Returns whether another repository still uses the tool.
+#[allow(dead_code)] // Until there is `dcforge integrate`.
+pub fn disable(folder: &str, tool: &str) -> Result<bool> {
+    Records::new(bridge::config_dir()?).disable(folder, tool)
+}
+
+struct Records {
+    folder: String,
+}
+
+impl Records {
+    fn new(folder: String) -> Self {
+        Records { folder }
+    }
+
+    fn path(&self, name: &str) -> String {
+        format!("{}/{name}", self.folder)
+    }
+
+    fn enabled(&self, folder: &str) -> Enabled {
+        let mut records = None;
+        let folders = Path::new(folder).ancestors();
+        for root in folders.filter(|f| f.join(".git").exists()) {
+            let root = root.to_string_lossy();
+            let Some(common) = common_dir(&root) else {
+                continue;
+            };
+            let text = std::fs::read_to_string(format!("{common}/config")).unwrap_or_default();
+            let mark = worktree::config_value(&text, "dcforge", "tasks");
+            let is_marked = mark.is_some_and(|mark| mark == "true");
+            let repo = match records.get_or_insert_with(|| self.read()) {
+                Ok(repos) => repos
+                    .get(&common)
+                    .map(|repo| Repo::from_json(&root, &common, repo)),
+                Err(e) if is_marked || self.is_listed(&common) => {
+                    return Enabled::Broken(e.to_string());
+                }
+                Err(_) => None,
+            };
+            return match (is_marked, repo) {
+                (true, Some(repo)) => Enabled::Yes(repo),
+                (true, None) => Enabled::Broken("This repository is marked for task environments, but not integrated on this computer (or it was moved). Run 'dcforge integrate'.".into()),
+                (false, Some(_)) => Enabled::Broken("dcforge.tasks is missing in the Git configuration of this repository. Run 'dcforge integrate' again, or 'dcforge integrate --remove'.".into()),
+                (false, None) => continue,
+            };
+        }
+        Enabled::No
+    }
+
+    fn enable(&self, folder: &str, tool: &str, docker: &Docker) -> Result<()> {
+        let _lock = self.lock()?;
+        let (root, common) = repository(folder)?;
+        let mut repos = self.read()?;
+        let old = repos.get(&common).unwrap_or(&Value::Null);
+        let mut repo = Repo::from_json(&root, &common, old);
+        if !repo.tools.iter().any(|t| t == tool) {
+            repo.tools.push(tool.to_owned());
+        }
+        let variable = |name| std::env::var(name).ok();
+        (repo.docker_host, repo.docker_context) =
+            docker_settings(docker, variable("DOCKER_HOST"), variable("DOCKER_CONTEXT"));
+        let is_path = docker.path.contains('/');
+        let path = is_path.then(|| paths::absolute(&docker.path));
+        repo.docker_path = Some(path.unwrap_or_else(|| docker.path.clone()));
+        repos.insert(common, repo.to_json());
+        self.write(&repos)?;
+        git_config(&root, &["dcforge.tasks", "true"], &docker.log)
+    }
+
+    fn disable(&self, folder: &str, tool: &str) -> Result<bool> {
+        let _lock = self.lock()?;
+        let (root, common) = repository(folder)?;
+        let mut repos = self.read()?;
+        if let Some(old) = repos.get(&common) {
+            let mut repo = Repo::from_json(&root, &common, old);
+            repo.tools.retain(|t| t != tool);
+            if repo.tools.is_empty() {
+                // First the mark, so that a failure in between is an error for commands.
+                unmark(&root, &common)?;
+                repos.remove(&common);
+            } else {
+                repos.insert(common, repo.to_json());
+            }
+            self.write(&repos)?;
+        } else {
+            unmark(&root, &common)?;
+        }
+        let uses_tool = |(common, repo): (&String, &Value)| {
+            let tools = str_list(repo.get("tools"));
+            Path::new(common).is_dir() && tools.iter().any(|t| t == tool)
+        };
+        Ok(repos.iter().any(uses_tool))
+    }
+
+    /// The values of the `.git` folders.
+    fn read(&self) -> Result<Obj> {
+        let path = self.path(FILE);
+        let text = match std::fs::read_to_string(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Obj::new()),
+            text => text.map_err(|e| Error::open(&e, &path))?,
+        };
+        let error = |why: &str| Error::described(format!("'{path}' can't be used: {why}"));
+        let value: Value = serde_json::from_str(&text).map_err(|e| error(&e.to_string()))?;
+        if value["version"].as_u64() != Some(VERSION) {
+            return Err(error("It is from another version of dcforge."));
+        }
+        let repos = value["repos"].as_object();
+        repos
+            .cloned()
+            .ok_or_else(|| error("It has no repositories."))
+    }
+
+    fn write(&self, repos: &Obj) -> Result<()> {
+        let value = json!({"version": VERSION, "repos": repos});
+        let list = repos.keys().fold(String::new(), |list, c| list + c + "\n");
+        self.replace(FILE, &format!("{value:#}\n"))?;
+        self.replace(LIST, &list)
+    }
+
+    fn replace(&self, name: &str, text: &str) -> Result<()> {
+        let path = self.path(name);
+        let new = format!("{path}.new");
+        paths::write_new(new.as_ref(), text.as_bytes(), 0o600)?;
+        std::fs::rename(&new, &path).map_err(|e| Error::open(&e, &path))
+    }
+
+    fn is_listed(&self, common: &str) -> bool {
+        let list = std::fs::read_to_string(self.path(LIST));
+        list.is_ok_and(|list| list.lines().any(|line| line == common))
+    }
+
+    /// Waits for other processes that change the records.
+    fn lock(&self) -> Result<File> {
+        let path = self.path("repos.lock");
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).truncate(false).write(true);
+        let file = options.open(&path).map_err(|e| Error::open(&e, &path))?;
+        // SAFETY: The file is open.
+        while unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() != std::io::ErrorKind::Interrupted {
+                return Err(e.into());
+            }
+        }
+        Ok(file)
+    }
+}
+
+/// The `.git` folder of the worktree or repository, without symbolic links.
+fn common_dir(root: &str) -> Option<String> {
+    let (_, common) = worktree::repository(root)?;
+    let common = std::fs::canonicalize(common).ok()?;
+    Some(common.to_string_lossy().into_owned())
+}
+
+/// The folder of the repository or worktree, and the `.git` folder.
+fn repository(folder: &str) -> Result<(String, String)> {
+    let real = std::fs::canonicalize(folder).map_err(|e| Error::open(&e, folder))?;
+    let real = real.to_string_lossy();
+    let root = worktree::repository(&real).map(|(root, _)| root);
+    let found = root.and_then(|root| {
+        let common = common_dir(&root)?;
+        Some((root, common))
+    });
+    found.ok_or_else(|| Error::described(format!("'{folder}' is not in a Git repository.")))
+}
+
+fn unmark(root: &str, common: &str) -> Result<()> {
+    let text = std::fs::read_to_string(format!("{common}/config")).unwrap_or_default();
+    if worktree::config_value(&text, "dcforge", "tasks").is_none() {
+        return Ok(());
+    }
+    git_config(root, &["--unset-all", "dcforge.tasks"], &Log::silent())
+}
+
+fn git_config(root: &str, args: &[&str], log: &Log) -> Result<()> {
+    let mut command = Command::new("git");
+    command.args(["-C", root, "config", "--local"]).args(args);
+    process::capture(&mut command, log).map(drop)
+}
+
+/// What `DOCKER_HOST` and `DOCKER_CONTEXT` have to be to get the same Docker later.
+fn docker_settings(
+    docker: &Docker,
+    host: Option<String>,
+    context: Option<String>,
+) -> (Option<String>, Option<String>) {
+    let host = host.filter(|h| !h.is_empty());
+    if host.is_some() {
+        return (host, None);
+    }
+    let context = context.filter(|c| !c.is_empty()).or_else(|| {
+        // Podman has none.
+        let name = docker.capture(&["context", "show"]).ok()?;
+        Some(name.trim().to_owned()).filter(|n| !n.is_empty())
+    });
+    (None, context)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::build::BuildFolder;
+    use crate::log::Log;
+    use std::sync::OnceLock;
+
+    /// A repository `main` with the worktree `t`, another one `other`, and a folder for the records.
+    struct Setup {
+        root: String,
+        records: Records,
+        _folder: BuildFolder,
+    }
+
+    impl Setup {
+        fn new() -> Self {
+            let folder = BuildFolder::create().unwrap();
+            let root = std::fs::canonicalize(&folder.0).unwrap();
+            let root = root.to_string_lossy().into_owned();
+            let setup = Setup {
+                records: Records::new(format!("{root}/config")),
+                root,
+                _folder: folder,
+            };
+            std::fs::create_dir(&setup.records.folder).unwrap();
+            for name in ["main", "other"] {
+                setup.git(&["init", "-q", name]);
+            }
+            setup.git(&["-C", "main", "commit", "-q", "--allow-empty", "-m", "one"]);
+            setup.git(&["-C", "main", "worktree", "add", "-q", "../t"]);
+            setup
+        }
+
+        fn git(&self, args: &[&str]) {
+            let mut command = std::process::Command::new("git");
+            command.args(["-c", "user.name=t", "-c", "user.email=t@localhost"]);
+            let status = command.args(args).current_dir(&self.root).status().unwrap();
+            assert!(status.success(), "{args:?}");
+        }
+
+        fn path(&self, name: &str) -> String {
+            format!("{}/{name}", self.root)
+        }
+
+        fn enabled(&self, name: &str) -> Enabled {
+            self.records.enabled(&self.path(name))
+        }
+
+        fn enable(&self, name: &str, tool: &str) {
+            let docker = docker("docker");
+            self.records
+                .enable(&self.path(name), tool, &docker)
+                .unwrap();
+        }
+
+        fn broken(&self, name: &str) -> String {
+            match self.enabled(name) {
+                Enabled::Broken(text) => text,
+                other => panic!("{other:?}"),
+            }
+        }
+
+        fn repo(&self, name: &str) -> Repo {
+            match self.enabled(name) {
+                Enabled::Yes(repo) => repo,
+                other => panic!("{other:?}"),
+            }
+        }
+
+        /// The list for scripts.
+        fn list(&self) -> String {
+            std::fs::read_to_string(format!("{}/enabled", self.records.folder)).unwrap()
+        }
+    }
+
+    fn docker(path: &str) -> Docker {
+        Docker {
+            path: path.into(),
+            args: Vec::new(),
+            env: Vec::new(),
+            cwd: "/".into(),
+            log: Log::silent(),
+            compose_path: "docker-compose".into(),
+            compose_env_files: Vec::new(),
+            compose_profiles: Vec::new(),
+            compose: OnceLock::new(),
+            podman: OnceLock::new(),
+            task: None,
+        }
+    }
+
+    #[test]
+    fn enabled_with_mark_and_record() {
+        let setup = Setup::new();
+        setup.enable("main", "claude");
+        std::fs::create_dir(setup.path("t/sub")).unwrap();
+        let repo = setup.repo("main");
+        assert_eq!(repo.common_dir, setup.path("main/.git"));
+        assert_eq!(
+            (repo.root, repo.tools),
+            (setup.path("main"), vec!["claude".to_owned()])
+        );
+        // A linked worktree is the same repository.
+        let repo = setup.repo("t/sub");
+        assert_eq!(repo.common_dir, setup.path("main/.git"));
+        assert_eq!(repo.root, setup.path("t"));
+        assert_eq!(setup.list(), format!("{}\n", setup.path("main/.git")));
+        assert!(matches!(setup.enabled("other"), Enabled::No));
+        assert!(matches!(setup.records.enabled("/"), Enabled::No));
+    }
+
+    #[test]
+    fn mark_alone_is_broken() {
+        let setup = Setup::new();
+        setup.git(&["-C", "main", "config", "dcforge.tasks", "true"]);
+        assert_eq!(setup.broken("t"), "This repository is marked for task environments, but not integrated on this computer (or it was moved). Run 'dcforge integrate'.");
+        setup.enable("other", "claude");
+        std::fs::rename(setup.path("other"), setup.path("moved")).unwrap();
+        assert!(setup.broken("moved").contains("it was moved"));
+        setup.git(&["-C", "main", "config", "dcforge.tasks", "false"]);
+        assert!(matches!(setup.enabled("t"), Enabled::No));
+    }
+
+    #[test]
+    fn record_alone_is_broken() {
+        let setup = Setup::new();
+        setup.enable("main", "claude");
+        setup.git(&["-C", "main", "config", "--unset", "dcforge.tasks"]);
+        assert_eq!(setup.broken("t"), "dcforge.tasks is missing in the Git configuration of this repository. Run 'dcforge integrate' again, or 'dcforge integrate --remove'.");
+        setup.git(&["-C", "main", "config", "dcforge.tasks", "false"]);
+        setup.broken("t");
+    }
+
+    #[test]
+    fn neither_is_not_enabled() {
+        let setup = Setup::new();
+        for name in ["main", "t", "other", "none"] {
+            assert!(matches!(setup.enabled(name), Enabled::No), "{name}");
+        }
+    }
+
+    /// A repository in another one, such as a submodule, belongs to the environment around it.
+    #[test]
+    fn inner_repository_is_that_around_it() {
+        let setup = Setup::new();
+        setup.enable("main", "claude");
+        setup.git(&["init", "-q", "main/inner"]);
+        assert_eq!(setup.repo("main/inner").root, setup.path("main"));
+    }
+
+    #[test]
+    fn broken_records() {
+        let setup = Setup::new();
+        setup.enable("main", "claude");
+        let file = format!("{}/repos.json", setup.records.folder);
+        let text = std::fs::read_to_string(&file).unwrap();
+        for broken in [
+            &text[..text.len() - 5],
+            &text.replace("\"version\": 1", "\"version\": 2"),
+        ] {
+            std::fs::write(&file, broken).unwrap();
+            assert!(setup.broken("t").contains("repos.json"));
+            let error = setup
+                .records
+                .enable(&setup.path("other"), "codex", &docker("docker"));
+            assert!(error.unwrap_err().message.contains("repos.json"));
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), *broken);
+            assert!(matches!(setup.enabled("other"), Enabled::No));
+        }
+    }
+
+    #[test]
+    fn tools_can_be_removed() {
+        let setup = Setup::new();
+        for (name, tool) in [
+            ("main", "claude"),
+            ("t", "codex"),
+            ("t", "codex"),
+            ("other", "codex"),
+        ] {
+            setup.enable(name, tool);
+        }
+        assert_eq!(setup.repo("t").tools, ["claude", "codex"]);
+        assert_eq!(setup.list().lines().count(), 2);
+        let disable = |name, tool| setup.records.disable(&setup.path(name), tool).unwrap();
+        assert!(disable("t", "codex"));
+        assert_eq!(setup.repo("main").tools, ["claude"]);
+        assert!(!disable("main", "claude"));
+        assert!(matches!(setup.enabled("t"), Enabled::No));
+        assert_eq!(setup.list(), format!("{}\n", setup.path("other/.git")));
+        assert!(!disable("main", "claude"));
+        assert!(!disable("other", "codex"));
+    }
+
+    #[test]
+    fn docker_is_remembered() {
+        let setup = Setup::new();
+        let fake = setup.path("docker");
+        let script = "#!/bin/sh\n[ \"$*\" = 'context show' ] && echo colima\n";
+        crate::paths::write_new(fake.as_ref(), script.as_bytes(), 0o755).unwrap();
+        let settings = |host: Option<&str>, context: Option<&str>| {
+            let text = |v: Option<&str>| v.map(str::to_owned);
+            docker_settings(&docker(&fake), text(host), text(context))
+        };
+        let expected = |host: Option<&str>, context: Option<&str>| {
+            (host.map(str::to_owned), context.map(str::to_owned))
+        };
+        // `DOCKER_HOST` counts more for the CLI.
+        assert_eq!(
+            settings(Some("tcp://a"), Some("b")),
+            expected(Some("tcp://a"), None)
+        );
+        assert_eq!(settings(Some(""), Some("b")), expected(None, Some("b")));
+        assert_eq!(settings(None, None), expected(None, Some("colima")));
+        let repo = Repo {
+            docker_context: Some("b".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            repo.docker_env(),
+            [
+                ("DOCKER_HOST", None),
+                ("DOCKER_CONTEXT", Some("b".to_owned()))
+            ]
+        );
+        assert_eq!(Repo::default().docker_env(), []);
+    }
+
+    #[test]
+    fn concurrent_changes_are_kept() {
+        let setup = Setup::new();
+        let tools: Vec<String> = (0..16).map(|i| format!("tool{i:02}")).collect();
+        std::thread::scope(|scope| {
+            for tool in &tools {
+                let setup = &setup;
+                scope.spawn(move || {
+                    // Without the lock of Git's configuration, which has its own.
+                    let docker = docker("docker");
+                    let records = Records::new(setup.records.folder.clone());
+                    records.enable(&setup.path("main"), tool, &docker).unwrap();
+                });
+            }
+        });
+        let mut found = setup.repo("main").tools;
+        found.sort();
+        assert_eq!(found, tools);
+    }
+}

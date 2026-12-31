@@ -11,6 +11,7 @@ use super::protocol::{
 use super::{client, config_dir, run_dir, run_file, NOT_ENABLED, UNREACHABLE};
 use crate::docker::{self, Docker};
 use crate::error::{Error, Result};
+use crate::integrate::repos::{self, Enabled, Repo};
 use crate::log::Log;
 use crate::task::start::{self, is_dev_container, is_running, start_existing};
 use crate::task::{protect, workspace, Task, TaskLock, TASK_LABEL, WORKSPACE_LABEL};
@@ -47,6 +48,15 @@ fn unreachable(e: impl std::fmt::Display) -> Refusal {
     (UNREACHABLE, format!("{e}\nThe command did not run."))
 }
 
+/// With what the command that failed said.
+fn failed(e: impl Into<Error>) -> Refusal {
+    let e = e.into();
+    match e.output.trim() {
+        "" => unreachable(e),
+        output => unreachable(format!("{e}\n{output}")),
+    }
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -69,6 +79,7 @@ struct Environment {
 
 /// A running container.
 struct Ready {
+    repo: Repo,
     task: Task,
     container: Value,
     docker: Arc<Docker>,
@@ -288,11 +299,15 @@ impl Daemon {
         let cwd = std::fs::canonicalize(&request.cwd);
         let cwd = cwd.map_err(|e| unreachable(Error::open(&e, &request.cwd)))?;
         let cwd = cwd.to_string_lossy().into_owned();
-        let Some(root) = enabled_root(&cwd) else {
-            let text = format!("{cwd} is not in a repository that uses task environments. The command did not run.");
-            return Err((NOT_ENABLED, text));
+        let repo = match repos::enabled(&cwd) {
+            Enabled::Yes(repo) => repo,
+            Enabled::Broken(text) => return Err(unreachable(text)),
+            Enabled::No => {
+                let text = format!("{cwd} is not in a repository that uses task environments. The command did not run.");
+                return Err((NOT_ENABLED, text));
+            }
         };
-        let base = configured_folder(&cwd, &root);
+        let base = configured_folder(&cwd, &repo.root);
         let environment = {
             let mut environments = lock(&self.environments);
             Arc::clone(environments.entry(base.clone()).or_default())
@@ -304,7 +319,7 @@ impl Daemon {
                 if is_closed(&call.from_client, 0) {
                     return Err((UNREACHABLE, String::new()));
                 }
-                environment.start(&base, &root, &cwd, request, call)?
+                environment.start(&base, &repo, &cwd, request, call)?
             };
             match call.run(started)? {
                 Some(finished) => return Ok(finished),
@@ -374,22 +389,6 @@ fn session_folders() -> Vec<String> {
     entries.filter_map(folder).collect()
 }
 
-/// The folder of the repository or worktree if it uses task environments. For submodules and other
-/// repositories in one, it is that.
-fn enabled_root(cwd: &str) -> Option<String> {
-    let folders = Path::new(cwd).ancestors();
-    let mut folders = folders.filter(|f| f.join(".git").exists());
-    let is_enabled = |folder: &&Path| {
-        let common = worktree::repository(&folder.to_string_lossy());
-        let config = common.map(|(_, common)| format!("{common}/config"));
-        let text = config.and_then(|c| std::fs::read_to_string(c).ok());
-        let mark = worktree::config_value(&text.unwrap_or_default(), "dcforge", "tasks");
-        mark.is_some_and(|mark| mark == "true")
-    };
-    let root = folders.find(is_enabled)?;
-    Some(root.to_string_lossy().into_owned())
-}
-
 /// The innermost folder with a configuration, else that of the repository. Only looks at names.
 fn configured_folder(cwd: &str, root: &str) -> String {
     let names = [".devcontainer/devcontainer.json", ".devcontainer.json"];
@@ -408,10 +407,11 @@ fn top_level(folder: &str) -> Option<String> {
 }
 
 /// Docker for the task. Its log is dropped, because it has commands.
-fn docker(task: Option<&Task>) -> Docker {
+fn docker(repo: &Repo, task: Option<&Task>) -> Docker {
     Docker {
-        path: "docker".into(),
+        path: repo.docker_path.clone().unwrap_or_else(|| "docker".into()),
         args: Vec::new(),
+        env: repo.docker_env(),
         cwd: task.map_or_else(|| "/".to_owned(), |t| t.workspace.clone()),
         log: Log::silent(),
         compose_path: "docker-compose".into(),
@@ -424,10 +424,10 @@ fn docker(task: Option<&Task>) -> Docker {
 }
 
 /// The dev container of the task for the folder, running ones first.
-fn find_container(base: &str, root: &str) -> Result<Option<(Task, Value)>> {
+fn find_container(base: &str, repo: &Repo) -> Result<Option<(Task, Value)>> {
     let labels = [TASK_LABEL.to_owned(), WORKSPACE_LABEL.to_owned()];
     const ATTEMPTS: u32 = 5;
-    let docker = docker(None);
+    let docker = docker(repo, None);
     let mut containers = docker.containers(&labels);
     for _ in 1..ATTEMPTS {
         // Others can remove a container at any time, which then can't be inspected.
@@ -445,7 +445,7 @@ fn find_container(base: &str, root: &str) -> Result<Option<(Task, Value)>> {
         found.retain(|(task, _)| task.workspace == base);
     } else {
         // A folder next to the one with the configuration.
-        found.retain(|(task, _)| top_level(&task.workspace).as_deref() == Some(root));
+        found.retain(|(task, _)| top_level(&task.workspace).as_ref() == Some(&repo.root));
         let first = found.first().map(|(task, _)| task.workspace.clone());
         if found
             .iter()
@@ -462,7 +462,7 @@ fn find_container(base: &str, root: &str) -> Result<Option<(Task, Value)>> {
 /// Waits while somebody creates or changes the environment.
 fn wait_for_lock(
     base: &str,
-    root: &str,
+    repo: &Repo,
     client: &File,
 ) -> Result<(TaskLock, Option<(Task, Value)>), Refusal> {
     let wait = std::env::var("DCFORGE_WAIT")
@@ -471,14 +471,14 @@ fn wait_for_lock(
     let wait = Duration::from_secs(wait.unwrap_or(90));
     let started = Instant::now();
     loop {
-        let found = find_container(base, root).map_err(unreachable)?;
+        let found = find_container(base, repo).map_err(failed)?;
         // Before there is a container, `up` has the lock of the default configuration.
         let id = found.as_ref().map(|(task, _)| task.id.clone());
         let id = id.or_else(|| Some(Task::resolve(base, None).ok()?.id));
         let id = id.ok_or_else(|| (UNREACHABLE, NO_ENVIRONMENT.to_owned()))?;
-        if let Some(lock) = TaskLock::try_new(&id).map_err(unreachable)? {
+        if let Some(lock) = TaskLock::try_new(&id).map_err(failed)? {
             // It can have changed before we had the lock.
-            return Ok((lock, find_container(base, root).map_err(unreachable)?));
+            return Ok((lock, find_container(base, repo).map_err(failed)?));
         }
         if started.elapsed() > wait {
             return Err((UNREACHABLE, CREATING.into()));
@@ -505,17 +505,21 @@ impl Environment {
     fn start(
         &mut self,
         base: &str,
-        root: &str,
+        repo: &Repo,
         cwd: &str,
         request: &Request,
         call: &mut Call,
     ) -> Result<Started, Refusal> {
+        if self.ready.as_ref().is_some_and(|ready| ready.repo != *repo) {
+            // It could be another Docker.
+            self.ready = None;
+        }
         for attempt in 0..2 {
             if self.ready.is_none() {
-                self.connect(base, root, call)?;
+                self.connect(base, repo, call)?;
             }
             self.last_used = Some(Instant::now());
-            let identity = self.identity(root);
+            let identity = self.identity(&repo.root);
             let Some(ready) = &mut self.ready else {
                 continue;
             };
@@ -524,7 +528,7 @@ impl Environment {
             if let Some(warning) = warning {
                 call.reply(reply::MESSAGE, warning.as_bytes());
             }
-            let mark = client::random_id().map_err(unreachable)?;
+            let mark = client::random_id().map_err(failed)?;
             let script = pool::script(&mark, cwd, &request.command, &identity);
             let started = if request.tty {
                 start_in_terminal(&ready.terminal, &script, call.size)
@@ -550,20 +554,20 @@ impl Environment {
         Err(unreachable("The container does not run commands."))
     }
 
-    fn connect(&mut self, base: &str, root: &str, call: &mut Call) -> Result<(), Refusal> {
-        let (_lock, found) = wait_for_lock(base, root, &call.from_client)?;
+    fn connect(&mut self, base: &str, repo: &Repo, call: &mut Call) -> Result<(), Refusal> {
+        let (_lock, found) = wait_for_lock(base, repo, &call.from_client)?;
         let (task, container) = found.ok_or_else(|| (UNREACHABLE, NO_ENVIRONMENT.to_owned()))?;
-        workspace::check_schema(&container).map_err(unreachable)?;
-        let docker = Arc::new(docker(Some(&task)));
+        workspace::check_schema(&container).map_err(failed)?;
+        let docker = Arc::new(docker(repo, Some(&task)));
         let container = if is_running(&container) {
             container
         } else {
-            start_existing(&task, &docker).map_err(unreachable)?
+            start_existing(&task, &docker).map_err(failed)?
         };
         let options = start::container_options();
         let found = start::found(&task, container.clone());
         let (pool, terminal) = {
-            let prepared = exec::prepare(found, &options, &docker).map_err(unreachable)?;
+            let prepared = exec::prepare(found, &options, &docker).map_err(failed)?;
             let template = |tty: bool| {
                 let command = prepared.target.command(&prepared.env, tty, &[]);
                 Template::new(&command, &task.workspace)
@@ -571,6 +575,7 @@ impl Environment {
             (Pool::new(template(false)), template(true))
         };
         self.ready = Some(Ready {
+            repo: repo.clone(),
             task,
             container,
             docker,
@@ -723,7 +728,7 @@ impl Call {
         };
         let stdin: Option<Box<dyn Write + Send>> = match &terminal {
             Some(terminal) => {
-                let copy = || terminal.try_clone().map_err(unreachable);
+                let copy = || terminal.try_clone().map_err(failed);
                 read(Some(Box::new(copy()?)), 0);
                 Some(Box::new(copy()?))
             }
@@ -737,7 +742,7 @@ impl Call {
                     .map(|s| Box::new(s) as Box<dyn Write + Send>)
             }
         };
-        let input = self.from_client.try_clone().map_err(unreachable)?;
+        let input = self.from_client.try_clone().map_err(failed)?;
         let is_terminal = terminal.is_some();
         // Another container needs the input if this one does not start the command.
         let start_input = Box::new(move || {
@@ -849,7 +854,7 @@ impl Call {
             pool::end(child);
             return Ok(Some(finished));
         }
-        let status = child.wait().map_err(unreachable)?;
+        let status = child.wait().map_err(failed)?;
         if !has_started[0] {
             // The first time it is only that the container ended.
             let text = String::from_utf8_lossy(&before);
