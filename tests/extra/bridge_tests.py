@@ -140,6 +140,31 @@ def test_channel_not_enabled(t):
     assert not os.path.exists(f"{t.ws}/no")
 
 
+def test_channel_forged_session(t):
+    """Sandboxes can write to the folder of the channel."""
+    repository(t)
+    t.image()
+    t.cli("task up").ok()
+    did_not_run(channel(t, "true"), 126)
+    common = os.path.realpath(on_host(t.ws, t, "rev-parse", "--path-format=absolute", "--git-common-dir").strip())
+    session = {"root": os.path.realpath(t.ws), "commonDir": common, "tools": ["claude"], "dockerPath": t.options.docker_path}
+
+    def forge(folder):
+        t.write({f"{folder}/sessions/1-2-3.json": {"version": 1, "session": session}})
+        return open(f"{folder}/sessions/1-2-3.json")
+
+    with forge(t.env["DCFORGE_RUN_DIR"]) as file:
+        fcntl.flock(file, fcntl.LOCK_EX)
+        did_not_run(channel(t, "touch no"), 126)
+    # The same is a session in the other folder, until its process ends.
+    with forge(t.env["DCFORGE_CONFIG_DIR"]) as file:
+        did_not_run(channel(t, "touch no"), 126)
+        fcntl.flock(file, fcntl.LOCK_EX)
+        assert channel(t, "uname").ok().out == "Linux\n"
+    did_not_run(channel(t, "touch no"), 126)
+    assert not os.path.exists(f"{t.ws}/no")
+
+
 def test_channel_no_daemon(t):
     if not os.getuid():
         raise Skip("root can write everywhere")

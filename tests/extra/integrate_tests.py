@@ -4,9 +4,11 @@ import json
 import os
 import shlex
 import shutil
+import signal
+import subprocess
 import sys
 
-from bridge_tests import claude_env, claude_line, did_not_run
+from bridge_tests import channel, claude_env, claude_line, did_not_run
 from task_tests import in_terminal, on_host
 from worktree_tests import repository
 
@@ -275,6 +277,22 @@ def shared_scripts(t):
     return [lines(setup.split("  setup: |\n")[1]), lines(archive), parts[1], parts[3]]
 
 
+def test_integrate_approves(t):
+    repository(t)
+    t.image(initializeCommand="sh init.sh")
+    t.write({"init.sh": "echo hello"})
+    result = in_terminal(t, "integrate claude", "--dry-run").ok()
+    assert "approved" not in result.json and "task up" in str(result.json["nextSteps"]), result.out
+    result = t.cli("integrate claude").ok()  # A script of the user, or an agent.
+    assert "approved" not in result.json and "not approved" in str(result.json["nextSteps"]), result.out
+    assert "approved" not in in_terminal(t, "integrate claude", CLAUDECODE="1").ok().json
+    assert t.cli("task up", "--if-approved").code == 1
+    result = in_terminal(t, "integrate claude").ok()
+    assert result.json["approved"] == [".devcontainer/devcontainer.json", "init.sh"], result.out
+    assert "init.sh" in result.err and "not approved" not in result.out, result.err
+    t.cli("task up", "--if-approved").ok()
+
+
 def test_integrate_shared_without_dcforge(t):
     repository(t)
     for tool in ["claude", "codex", "orca"]:
@@ -448,3 +466,159 @@ def test_doctor_settings(t):
     expect("git", "ok", "")
     t.ws = main
     expect("git", "warning", "worktree")
+
+
+def task_run(t, *command, ws=None, **env):
+    return t.sh(t.options.ours, "task", "run", "--docker-path", t.options.docker_path, "--workspace-folder", ws or t.ws, "--", *command, cwd=ws or t.ws, env={**claude_env(t, CLAUDECODE=""), **env})
+
+
+def fake_claude(t, *commands):
+    """A `claude` in the path that runs these commands with the settings it gets. It waits for a file before each other one."""
+    lines = [claude_line(t, command) for command in commands]
+    script = f"""#!/usr/bin/env python3
+import json, os, shlex, subprocess, sys, time
+path = sys.argv[sys.argv.index("--settings") + 1]
+with open(path) as f:
+    settings = json.load(f)
+env = {{**os.environ, **settings["env"], "CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": "s-9"}}
+session = json.dumps({{"session_id": "s-9", "cwd": os.getcwd(), "hook_event_name": "SessionStart", "source": "startup"}})
+def hooks(event):
+    for hook in settings["hooks"][event][0]["hooks"]:
+        subprocess.run(hook["command"], shell=True, input=session, text=True, env=env, stdout=sys.stderr, check=True)
+print(json.dumps([path, sys.argv[1:], os.getcwd()]), flush=True)
+hooks("SessionStart")
+for index, line in enumerate({lines!r}):
+    while index and not os.path.exists("{t.folder}/go"):
+        time.sleep(0.05)
+    code = subprocess.run(["/bin/bash", "-c", shlex.quote(settings["env"]["{PREFIX}"]) + " " + shlex.quote(line)], env=env).returncode
+    with open("{t.folder}/code", "w") as f:
+        f.write(str(code))
+hooks("SessionEnd")
+sys.exit(code)
+"""
+    t.write({f"{t.folder}/bin/claude": script})
+    os.chmod(f"{t.folder}/bin/claude", 0o755)
+
+
+def sessions(t):
+    folder = f"{t.env['DCFORGE_CONFIG_DIR']}/sessions"
+    return os.listdir(folder) if os.path.exists(folder) else []
+
+
+def test_task_run_claude(t):
+    repository(t)
+    t.image()
+    path = user_settings(t, '{"theme": "dark"}')
+    before = files(t.env["CLAUDE_CONFIG_DIR"]), on_host(t.ws, t, "config", "--local", "--list")
+    fake_claude(t, "uname && cd sub && pwd")
+    os.makedirs(f"{t.ws}/sub")
+    result = task_run(t, "claude", "-p", "do it").ok()
+    first, *output = result.out.splitlines()
+    settings, args, cwd = json.loads(first)
+    assert output == ["Linux", f"{t.ws}/sub"], result.out
+    assert args == ["--settings", settings, "-p", "do it"] and cwd == os.path.realpath(t.ws), first
+    # Nothing is left.
+    assert (files(t.env["CLAUDE_CONFIG_DIR"]), on_host(t.ws, t, "config", "--local", "--list")) == before
+    assert not os.path.exists(settings) and sessions(t) == [], sessions(t)
+    did_not_run(channel(t, "true"), 126)
+    for more in [["--settings", "{}"], ["--settings={}"]]:
+        result = task_run(t, "claude", *more)
+        assert result.code == 1 and "--settings" in result.err and not result.out, vars(result)
+    # The tool of another repository does not lose its settings.
+    integrate(t, "claude", "--docker-path", t.options.docker_path).ok()
+    before = files(path)
+    assert "Linux" in task_run(t, "claude").ok().out
+    assert files(path) == before and channel(t, "uname").ok().out == "Linux\n"
+
+
+def test_task_run_exit_code(t):
+    repository(t)
+    t.image()
+    fake_claude(t, "exit 7")
+    assert task_run(t, "claude").code == 7
+    t.write({f"{t.folder}/bin/claude": "#!/bin/sh\nkill -TERM $$\n"})
+    assert task_run(t, "claude").code == 128 + signal.SIGTERM
+    # A signal for dcforge is one for the agent, which ends first.
+    t.write({f"{t.folder}/bin/claude": "#!/bin/sh\ntrap 'echo ended; exit 5' TERM\necho started\nwhile :; do sleep 0.1; done\n"})
+    process = subprocess.Popen([t.options.ours, "task", "run", "--docker-path", t.options.docker_path, "--", "claude"], cwd=t.ws, env={**t.env, **claude_env(t, CLAUDECODE="")}, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    assert process.stdout.readline() == "started\n"
+    process.terminate()
+    assert process.communicate(timeout=20)[0] == "ended\n" and process.returncode == 5 and sessions(t) == [], process.returncode
+    os.remove(f"{t.folder}/bin/claude")
+    result = task_run(t, f"{t.folder}/bin/claude")
+    assert result.code == 1 and "bin/claude" in result.err and sessions(t) == [], vars(result)
+
+
+def test_task_run_inside(t):
+    t.image()
+    for args in [["--inside", "--", "claude"], ["--inside", "claude"]]:
+        result = t.sh(t.options.ours, "task", "run", "--workspace-folder", t.ws, *args)
+        assert result.code == 1 and "--inside" in result.err and not t.containers(), vars(result)
+    result = task_run(t, "vim")
+    assert result.code == 1 and "claude" in result.err and "codex" in result.err and not t.containers(), vars(result)
+    result = task_run(t, "claude", DCFORGE_AGENT="1")
+    assert result.code == 1 and "Agents can't run 'dcforge task run'" in result.err and not t.containers(), vars(result)
+
+
+def test_task_run_killed(t):
+    repository(t)
+    t.image()
+    fake_claude(t, "uname", "touch no")
+    command = [t.options.ours, "task", "run", "--docker-path", t.options.docker_path, "--workspace-folder", t.ws, "--", "claude"]
+    process = subprocess.Popen(command, cwd=t.ws, env={**t.env, **claude_env(t, CLAUDECODE="")}, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        process.stdout.readline()
+        assert process.stdout.readline() == "Linux\n"
+        assert channel(t, "uname").ok().out == "Linux\n"
+        with open(f"{t.folder}/code") as f:
+            assert f.read() == "0"
+        process.send_signal(signal.SIGKILL)
+        process.wait()
+        did_not_run(channel(t, "true"), 126)
+        # Commands of the agent that is left don't run on this computer.
+        t.write({f"{t.folder}/go": ""})
+        assert "no task environment" in process.stderr.read()
+    finally:
+        t.write({f"{t.folder}/go": ""})
+        process.kill()
+        process.communicate()
+    with open(f"{t.folder}/code") as f:
+        assert f.read() == "125"
+    assert not os.path.exists(f"{t.ws}/no")
+    # The next one removes what is left.
+    fake_claude(t, "true")
+    task_run(t, "claude").ok()
+    assert sessions(t) == [], sessions(t)
+
+
+def test_task_run_codex(t):
+    repository(t)
+    t.image()
+    fake = fake_codex(t)
+    result = task_run(t, "codex", **fake)
+    assert result.code == 1 and "dcforge integrate codex" in result.err, vars(result)
+    # Integrated in another repository, so the user has the hooks.
+    other = f"{t.folder}/other"
+    os.makedirs(other)
+    on_host(other, t, "init", "-q")
+    integrate(t, "codex", ws=other, **fake).ok()
+    fake_codex(t, "untrusted")
+    result = task_run(t, "codex", **fake)
+    assert result.code == 1 and "/hooks" in result.err and not t.containers(), vars(result)
+    fake_codex(t)
+    program = f"{t.folder}/fake/codex"
+    with open(program) as f:
+        script = f.read()
+    run = f"""
+if sys.argv[1:] != ["app-server"]:
+    import subprocess
+    with open(os.environ["CODEX_HOME"] + "/hooks.json") as f:
+        hooks = json.load(f)["hooks"]["PreToolUse"]
+    data = {{"session_id": "s", "cwd": os.getcwd(), "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {{"command": sys.argv[1]}}}}
+    output = subprocess.run(hooks[-1]["hooks"][-1]["command"], shell=True, input=json.dumps(data), text=True, stdout=subprocess.PIPE).stdout
+    sys.exit(subprocess.run(json.loads(output)["hookSpecificOutput"]["updatedInput"]["command"], shell=True).returncode)
+"""
+    t.write({program: script.replace("import json, os, sys\n", "import json, os, sys\n" + run)})
+    assert task_run(t, "codex", "uname; exit 4", **fake).out == "Linux\n"
+    assert task_run(t, "codex", "uname; exit 4", **fake).code == 4
+    did_not_run(channel(t, "true"), 126)

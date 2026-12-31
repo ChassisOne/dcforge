@@ -17,9 +17,11 @@ use crate::docker::Docker;
 use crate::error::{Error, Result};
 use crate::integrate::repos::Repo;
 use crate::options::Args;
+use crate::task::approval;
 use crate::task::start::is_running;
 use crate::{paths, worktree};
 use protocol::Request;
+pub use session::WORKSPACE_VARIABLE;
 use std::fs::File;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -81,6 +83,14 @@ pub fn approval_hint(folder: &str, repo: &Repo) -> Option<String> {
     session::hint(folder, repo)
 }
 
+/// Approves the configuration of the folder if a user runs this at a terminal, and returns the
+/// names of what belongs to it.
+pub fn approve(folder: &str, repo: &Repo) -> Option<Vec<String>> {
+    approval::is_user()
+        .then(|| session::approve(folder, repo))
+        .flatten()
+}
+
 /// The Docker that the environments of the repository use.
 pub fn docker(repo: &Repo) -> Docker {
     daemon::docker(repo, None)
@@ -137,6 +147,11 @@ fn without_input() {
         // SAFETY: Both are open.
         unsafe { libc::dup2(null.as_raw_fd(), libc::STDIN_FILENO) };
     }
+}
+
+/// Starts the daemon for an agent outside of its sandbox, which could not do that.
+pub fn ensure_daemon() -> Result<()> {
+    client::ensure_daemon()
 }
 
 /// `dcforge daemon`.

@@ -643,6 +643,17 @@ const COMMANDS: &[CommandInfo] = &[
         about: "Execute a command in the task's dev container, resuming it if necessary",
     },
     CommandInfo {
+        name: "task run",
+        flags: &[
+            DOCKER_FLAGS,
+            TASK_FLAGS,
+            COMMON,
+            &[("inside", Bool(false), "Run the agent itself in the container. Not supported yet.")],
+        ],
+        positionals: ("<agent> [args..]", 1, usize::MAX),
+        about: "Start claude or codex on this computer, with its commands in the task's environment, without 'dcforge integrate'",
+    },
+    CommandInfo {
         name: "task shell",
         flags: &[DOCKER_FLAGS, TASK_FLAGS, COMMON],
         positionals: ("[cmd] [args..]", 0, usize::MAX),
@@ -937,7 +948,7 @@ pub fn parse(args: Vec<String>) -> Result<Invocation, String> {
         let command = result.command.as_deref();
         let is_exec = matches!(
             command,
-            Some("exec" | "shell" | "task exec" | "task shell" | "bridge exec")
+            Some("exec" | "shell" | "task exec" | "task run" | "task shell" | "bridge exec")
         );
         if arg == "--" {
             result.rest.extend(args);

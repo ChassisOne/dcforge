@@ -15,10 +15,13 @@ use crate::error::{Error, Result};
 use crate::js::Obj;
 use crate::log::{Level, Log};
 use crate::options::Args;
-use crate::{container, exec, host_share, lockfile, paths, process, stop, up, worktree};
+use crate::{
+    bridge, container, exec, host_share, integrate, lockfile, paths, process, stop, up, worktree,
+};
 use serde_json::{json, Value};
 use std::io::Write;
-use std::process::ExitCode;
+use std::os::unix::process::ExitStatusExt;
+use std::process::{Command, ExitCode};
 use std::time::SystemTime;
 
 type Entries = Vec<(&'static str, Option<Value>)>;
@@ -32,7 +35,7 @@ pub fn run(args: &Args, positionals: &[String]) -> ExitCode {
         }
     }
     let command = args.command();
-    let is_harmful = matches!(command, "task pause" | "task rm" | "task gc");
+    let is_harmful = matches!(command, "task pause" | "task rm" | "task gc" | "task run");
     if is_harmful && std::env::var_os(AGENT_VARIABLE).is_some_and(|v| !v.is_empty()) {
         // Another command of the host can have started it.
         let mut words = vec!["dcforge"];
@@ -46,6 +49,7 @@ pub fn run(args: &Args, positionals: &[String]) -> ExitCode {
         "task ports" => run_ports(args),
         "task pause" => run_pause(args),
         "task exec" | "task shell" => run_exec(args, positionals),
+        "task run" => run_agent(args, positionals),
         "task rm" => run_rm(args),
         "task list" => run_list(args),
         _ => run_gc(args),
@@ -114,6 +118,18 @@ enum Consent {
     Script,
     /// An agent or a hook, or a user who might not know that the configuration changed.
     OnlyApproved,
+}
+
+impl Consent {
+    fn of_caller() -> Self {
+        if approval::is_agent() {
+            Consent::OnlyApproved
+        } else if approval::is_user() {
+            Consent::User
+        } else {
+            Consent::Script
+        }
+    }
 }
 
 /// Creates or starts the environment. With a configuration that is not approved, it only starts
@@ -196,12 +212,10 @@ fn run_up(args: &Args, must_exist: bool) -> ExitCode {
         if must_exist {
             dev_container(&task, &docker)?;
         }
-        let consent = if must_exist || args.bool("if-approved") || approval::is_agent() {
+        let consent = if must_exist || args.bool("if-approved") {
             Consent::OnlyApproved
-        } else if process::stdin_is_terminal() {
-            Consent::User
         } else {
-            Consent::Script
+            Consent::of_caller()
         };
         let up = bring_up(&task, args, &docker, &consent)?;
         prepare_protection(&task, &docker);
@@ -285,6 +299,51 @@ fn run_exec(args: &Args, command: &[String]) -> ExitCode {
         exec::exec(found, &container_options(args), &docker, command)
     });
     exec_exit_code(&docker.log, result)
+}
+
+/// `dcforge task run`: an agent on this computer that uses the environment.
+fn run_agent(args: &Args, command: &[String]) -> ExitCode {
+    let log = args.log(&Obj::new());
+    match agent(args, command) {
+        Ok(code) => code.into(),
+        Err(e) => fail(&log, &e),
+    }
+}
+
+fn agent(args: &Args, command: &[String]) -> Result<u8> {
+    if args.bool("inside") {
+        return Err(Error::described("--inside is not supported yet. Without it the agent runs on this computer, and its commands in the container."));
+    }
+    let task = task_from_args(args, &docker(args, None))?;
+    let tool = integrate::check_session(command, &task.workspace)?;
+    let docker = docker(args, Some(&task));
+    log_start(&docker.log, &task.location());
+    {
+        let _lock = task.lock()?;
+        bring_up(&task, args, &docker, &Consent::of_caller())?;
+        prepare_protection(&task, &docker);
+        protect::check_task(&docker, &task.id, &dev_container(&task, &docker)?)?;
+    }
+    bridge::ensure_daemon()?;
+    let agent = integrate::start_session(tool, &task.workspace, &docker)?;
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let cwd = if cwd.starts_with(&task.workspace) {
+        cwd
+    } else {
+        task.workspace.clone().into()
+    };
+    let mut process = Command::new(&command[0]);
+    process.args(&agent.args).args(&command[1..]);
+    process.current_dir(cwd);
+    process.env(bridge::WORKSPACE_VARIABLE, &task.workspace);
+    let child = process.spawn();
+    let mut child =
+        child.map_err(|e| Error::described(format!("'{}' can't be started: {e}", command[0])))?;
+    process::outlive_signals(child.id() as i32);
+    let status = child.wait()?;
+    drop(agent);
+    let signal = || 128 + status.signal().unwrap_or(0) as u8;
+    Ok(status.code().map_or_else(signal, |code| code as u8))
 }
 
 /// The dev container, started if necessary.

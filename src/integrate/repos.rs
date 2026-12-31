@@ -2,6 +2,7 @@
 //! on this computer. Sandboxes of agents can change the mark, but not the record, so a changed mark
 //! is an error and never a reason to run commands on the host.
 
+use super::sessions::{self, Session};
 use crate::bridge::{self, settings};
 use crate::docker::Docker;
 use crate::error::{Error, Result};
@@ -48,7 +49,7 @@ impl Repo {
         ]
     }
 
-    fn from_json(root: &str, common_dir: &str, value: &Value) -> Self {
+    pub(super) fn from_json(root: &str, common_dir: &str, value: &Value) -> Self {
         let text = |name: &str| value[name].as_str().map(str::to_owned);
         Repo {
             root: root.to_owned(),
@@ -60,7 +61,24 @@ impl Repo {
         }
     }
 
-    fn to_json(&self) -> Value {
+    pub(super) fn add_tools(&mut self, tools: &[String]) {
+        for tool in tools {
+            if !self.tools.contains(tool) {
+                self.tools.push(tool.clone());
+            }
+        }
+    }
+
+    fn set_docker(&mut self, docker: &Docker) {
+        let variable = |name| std::env::var(name).ok();
+        (self.docker_host, self.docker_context) =
+            docker_settings(docker, variable("DOCKER_HOST"), variable("DOCKER_CONTEXT"));
+        let is_path = docker.path.contains('/');
+        let path = is_path.then(|| paths::absolute(&docker.path));
+        self.docker_path = Some(path.unwrap_or_else(|| docker.path.clone()));
+    }
+
+    pub(super) fn to_json(&self) -> Value {
         json!({
             "tools": self.tools,
             "dockerPath": self.docker_path,
@@ -85,6 +103,19 @@ pub fn enable(folder: &str, tool: &str, docker: &Docker) -> Result<()> {
 
 pub fn disable(folder: &str, tool: &str) -> Result<()> {
     Records::new(bridge::config_dir()?).disable(folder, tool)
+}
+
+/// Enables the repository or linked worktree of the folder for a tool until the result is dropped.
+pub fn start_session(folder: &str, tool: &str, docker: &Docker) -> Result<Session> {
+    let (root, common_dir) = repository(folder)?;
+    let mut repo = Repo {
+        root,
+        common_dir,
+        tools: vec![tool.to_owned()],
+        ..Repo::default()
+    };
+    repo.set_docker(docker);
+    Session::start(&bridge::config_dir()?, &repo)
 }
 
 /// What is known about the repository of a folder.
@@ -133,11 +164,18 @@ impl Records {
                 }
                 Err(_) => None,
             };
+            let session = sessions::find(&self.folder, &root, &common);
             return match (is_marked, repo) {
-                (true, Some(repo)) => Enabled::Yes(repo),
+                (true, Some(mut repo)) => {
+                    repo.add_tools(&session.map(|s| s.tools).unwrap_or_default());
+                    Enabled::Yes(repo)
+                }
                 (true, None) => Enabled::Broken("This repository is marked for task environments, but not integrated on this computer (or it was moved). Run 'dcforge integrate'.".into()),
                 (false, Some(_)) => Enabled::Broken("dcforge.tasks is missing in the Git configuration of this repository. Run 'dcforge integrate' again, or 'dcforge integrate --remove'.".into()),
-                (false, None) => continue,
+                (false, None) => match session {
+                    Some(repo) => Enabled::Yes(repo),
+                    None => continue,
+                },
             };
         }
         match self.owner(folder) {
@@ -168,15 +206,8 @@ impl Records {
         let mut repos = self.read()?;
         let old = repos.get(&common).unwrap_or(&Value::Null);
         let mut repo = Repo::from_json(&root, &common, old);
-        if !repo.tools.iter().any(|t| t == tool) {
-            repo.tools.push(tool.to_owned());
-        }
-        let variable = |name| std::env::var(name).ok();
-        (repo.docker_host, repo.docker_context) =
-            docker_settings(docker, variable("DOCKER_HOST"), variable("DOCKER_CONTEXT"));
-        let is_path = docker.path.contains('/');
-        let path = is_path.then(|| paths::absolute(&docker.path));
-        repo.docker_path = Some(path.unwrap_or_else(|| docker.path.clone()));
+        repo.add_tools(&[tool.to_owned()]);
+        repo.set_docker(docker);
         repos.insert(common, repo.to_json());
         self.write(&repos)?;
         git_config(&root, &["dcforge.tasks", "true"], &docker.log)

@@ -11,7 +11,7 @@ use crate::error::{Error, Result};
 use crate::integrate::repos;
 use crate::js::{get_str, str_list, Obj};
 use crate::log::Level;
-use crate::{config, jsonc, lifecycle, lockfile, paths, worktree, yaml};
+use crate::{config, jsonc, lifecycle, lockfile, paths, process, worktree, yaml};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
@@ -611,6 +611,22 @@ pub fn hint(task: &Task, now: &Result<Fingerprint>) -> Option<String> {
     Some(format!(
         "{why} Review it, then run 'dcforge task up' in a terminal."
     ))
+}
+
+/// For a user who runs something at a terminal, and with that approves what is there now. The names
+/// are for people.
+pub fn approve_now(task: &Task, docker: &Docker) -> Result<Vec<String>> {
+    let now = fingerprint(task, docker)?;
+    approve(task, &now)?;
+    // Files that would be used if they were there count too.
+    let root = root(task);
+    let is_there = |name: &String| name == COMPOSE_VALUES || Path::new(&root).join(name).exists();
+    Ok(now.0.into_keys().filter(is_there).collect())
+}
+
+/// Whether a user runs this at a terminal.
+pub fn is_user() -> bool {
+    process::stdin_is_terminal() && !is_agent()
 }
 
 /// Watches the files between the check and their use.

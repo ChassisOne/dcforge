@@ -4,12 +4,14 @@ mod claude;
 mod codex;
 mod edit;
 pub mod repos;
+mod sessions;
 mod shared;
 
 use crate::bridge::place::{self, AGENT_VARIABLE};
 use crate::bridge::{self, protocol::quote};
 use crate::cli::{exit_code, fail, log_error, print_result, result};
 use crate::config::Location;
+use crate::docker::Docker;
 use crate::error::Result;
 use crate::js::Obj;
 use crate::options::Args;
@@ -19,6 +21,7 @@ use codex::Codex;
 use edit::{Change, What};
 use repos::{Enabled, State};
 use serde_json::{json, Value};
+use sessions::Session;
 use std::process::ExitCode;
 
 const CODEX_HOOK: &str = include_str!("../../assets/codex-hook.sh");
@@ -29,6 +32,8 @@ const USES_ENVIRONMENT: &str = include_str!("../../assets/usesEnvironment.sh");
 struct Outcome {
     changes: Vec<Change>,
     next_steps: Vec<String>,
+    /// The files of the dev container configuration, if the user approved it with this.
+    approved: Option<Vec<String>>,
     /// Other repositories still need the settings of the user.
     keeps_settings: bool,
 }
@@ -61,6 +66,7 @@ pub fn run(args: &Args) -> ExitCode {
                 ("tool", Some(tool.into())),
                 ("dryRun", Some(is_dry.into())),
                 ("changes", Some(changes.into())),
+                ("approved", outcome.approved.map(Value::from)),
                 ("nextSteps", Some(outcome.next_steps.into())),
             ];
             (true, entries)
@@ -129,6 +135,12 @@ fn describe(outcome: &Outcome, tool: &str, is_dry: bool) -> String {
             "\nThe settings of the user for {} stay, because other repositories use them.\n",
             name(tool)
         );
+    }
+    if let Some(names) = &outcome.approved {
+        text += "\nAgents can create task environments with the dev container configuration as it is now. You approved it by running this:\n";
+        for name in names {
+            text += &format!("  {name}\n");
+        }
     }
     if !outcome.next_steps.is_empty() {
         text += "\nNext steps:\n";
@@ -271,6 +283,81 @@ pub fn health(tool: &str, state: &State) -> Result<Health> {
     })
 }
 
+/// What an agent of `dcforge task run` needs, if it isn't one we support or can't be used.
+pub fn check_session(command: &[String], folder: &str) -> Result<&'static str> {
+    let program = command.first().map_or("", String::as_str);
+    let tool = match program.rsplit('/').next() {
+        Some("claude") => "claude",
+        Some("codex") => "codex",
+        _ => {
+            let text = format!("'dcforge task run' can start 'claude' and 'codex', but not '{program}'. Use 'dcforge task exec' to run a program in the container.");
+            return Err(Error::described(text));
+        }
+    };
+    if let Enabled::Broken(text) = repos::enabled(folder) {
+        return Err(Error::described(text));
+    }
+    let state = repos::state(folder)?;
+    match Tool::new(tool, Some(&state))? {
+        Tool::Claude(_) => {
+            let is_settings = |arg: &String| arg == "--settings" || arg.starts_with("--settings=");
+            if command.iter().take_while(|a| *a != "--").any(is_settings) {
+                return Err(Error::described("'dcforge task run' needs the option --settings of claude itself. Put your settings into '.claude/settings.local.json', or use 'dcforge integrate claude'."));
+            }
+        }
+        Tool::Codex(codex) => {
+            let codex = Codex {
+                program: program.to_owned(),
+                ..codex
+            };
+            check_codex(&codex, &state.root)?;
+        }
+        Tool::Orca => {}
+    }
+    Ok(tool)
+}
+
+/// Codex only runs hooks that the user trusts, so they can't be added for one session.
+fn check_codex(codex: &Codex, root: &str) -> Result<()> {
+    let changes = codex.changes(&backup()?)?;
+    if changes.iter().any(|c| matches!(c.what, What::Add(_))) {
+        return Err(Error::described("Codex needs the hooks of dcforge in your settings, and that you trust them. That is not possible for only one session. Run 'dcforge integrate codex' in a repository first."));
+    }
+    match codex.trust(root) {
+        Trust::Yes => {}
+        Trust::No(step) | Trust::Unknown(step) => {
+            let text = format!("Codex would run its commands on this computer. {step}");
+            return Err(Error::described(text));
+        }
+    }
+    for step in codex.sandbox_steps() {
+        eprintln!("dcforge: {step}");
+    }
+    Ok(())
+}
+
+/// An agent of `dcforge task run`, which uses the environment until this is dropped.
+pub struct Agent {
+    /// For the options of the agent.
+    pub args: Vec<String>,
+    _session: Session,
+}
+
+pub fn start_session(tool: &'static str, folder: &str, docker: &Docker) -> Result<Agent> {
+    let state = repos::state(folder)?;
+    let session = repos::start_session(folder, tool, docker)?;
+    let mut args = Vec::new();
+    if let Tool::Claude(claude) = Tool::new(tool, Some(&state))? {
+        write_script(&claude.bridge)?;
+        let settings = claude.for_session()?;
+        args = vec!["--settings".to_owned(), session.write_settings(&settings)?];
+    }
+    Ok(Agent {
+        args,
+        _session: session,
+    })
+}
+
 /// What is wrong with the script that Claude Code starts.
 fn script_problem(path: &str) -> Option<String> {
     let Ok(text) = std::fs::read_to_string(path) else {
@@ -322,6 +409,7 @@ fn add(tool: &str, folder: &str, is_dry: bool, args: &Args) -> Result<Outcome> {
         return Ok(Outcome {
             changes,
             next_steps: orca_steps(&state),
+            approved: None,
             keeps_settings: false,
         });
     }
@@ -344,6 +432,10 @@ fn add(tool: &str, folder: &str, is_dry: bool, args: &Args) -> Result<Outcome> {
     if moves_hooks && tool == "codex" {
         next_steps.push(MOVED.into());
     }
+    let approved = match repos::enabled(&state.root) {
+        Enabled::Yes(repo) if !is_dry => bridge::approve(&state.root, &repo),
+        _ => None,
+    };
     next_steps.extend(approval_step(&state.root, is_dry));
     next_steps.push(format!(
         "Start new sessions of {}. Those that are open don't know about the environment.",
@@ -352,6 +444,7 @@ fn add(tool: &str, folder: &str, is_dry: bool, args: &Args) -> Result<Outcome> {
     Ok(Outcome {
         changes,
         next_steps,
+        approved,
         keeps_settings: false,
     })
 }
@@ -410,6 +503,7 @@ fn remove(tool: &str, folder: &str, is_dry: bool, is_shared: bool) -> Result<Out
     Ok(Outcome {
         changes,
         next_steps,
+        approved: None,
         keeps_settings,
     })
 }

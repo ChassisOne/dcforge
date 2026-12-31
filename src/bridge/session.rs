@@ -20,12 +20,26 @@ const PATIENCE: Duration = Duration::from_secs(10);
 /// Of sessions that did not say that they ended.
 const MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
+/// The workspace for agents that `dcforge task run` starts. Their commands never run on the host if
+/// that process is gone.
+pub const WORKSPACE_VARIABLE: &str = "DCFORGE_SESSION_WORKSPACE";
+
+fn session_workspace() -> Option<String> {
+    let workspace = std::env::var(WORKSPACE_VARIABLE).ok();
+    workspace.filter(|w| !w.is_empty())
+}
+
 /// Whether commands of the tool in the folder belong in an environment.
 pub fn enabled(cwd: &str, tool: &str) -> Enabled {
-    match repos::enabled(cwd) {
+    let enabled = match repos::enabled(cwd) {
         Enabled::Yes(repo) if !repo.tools.iter().any(|t| t == tool) => Enabled::No,
         other => other,
+    };
+    let is_in = |workspace: String| worktree::strip_folder(cwd, &workspace).is_some();
+    if matches!(enabled, Enabled::No) && session_workspace().is_some_and(is_in) {
+        return Enabled::Broken("The 'dcforge task run' that started this session has ended, so it has no task environment anymore. Start a new session.".into());
     }
+    enabled
 }
 
 /// The name of the file. None if the ID could lead to another folder.
@@ -38,9 +52,12 @@ fn file_name(tool: &str, id: &str) -> Option<String> {
 /// The repository of the session, if it began in one with environments and the folder is not in
 /// any repository, or in that one although it isn't enabled anymore.
 pub fn left_workspace(tool: &str, id: &str, cwd: &str) -> Option<String> {
-    let path = format!("{}/{FOLDER}/{}", run_dir().ok()?, file_name(tool, id)?);
-    let session: Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
-    let workspace = session["workspace"].as_str()?;
+    let registered = || {
+        let path = format!("{}/{FOLDER}/{}", run_dir().ok()?, file_name(tool, id)?);
+        let session: Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+        session["workspace"].as_str().map(str::to_owned)
+    };
+    let workspace = &registered().or_else(session_workspace)?;
     let is_in_other =
         worktree::repository(cwd).is_some() && worktree::strip_folder(cwd, workspace).is_none();
     (!is_in_other).then(|| workspace.to_owned())
@@ -174,6 +191,15 @@ pub fn hint(cwd: &str, repo: &Repo) -> Option<String> {
     let task = Task::resolve(&base, None).ok()?;
     let docker = daemon::docker(repo, Some(&task));
     approval::hint(&task, &approval::fingerprint(&task, &docker))
+}
+
+/// Approves the configuration for the folder. None if there is none, or if it can't be known what
+/// belongs to it, which `hint` explains.
+pub fn approve(cwd: &str, repo: &Repo) -> Option<Vec<String>> {
+    let base = daemon::configured_folder(cwd, &repo.root);
+    let task = Task::resolve(&base, None).ok()?;
+    let docker = daemon::docker(repo, Some(&task));
+    approval::approve_now(&task, &docker).ok()
 }
 
 /// Starts the environment, and waits for a short time.

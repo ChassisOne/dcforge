@@ -34,8 +34,8 @@ impl Claude {
         files.map(|file| File::read(&file)).collect()
     }
 
-    /// What is missing in the settings of the user.
-    pub fn changes(&self, backup: &str) -> Result<Vec<Change>> {
+    /// The settings, with '[]' for an entry of a list.
+    fn wanted(&self) -> Result<Vec<(&'static str, Value)>> {
         let files = self.files()?;
         for file in &files {
             let other = file.get(PREFIX).as_str().filter(|p| !p.is_empty());
@@ -59,7 +59,26 @@ impl Claude {
         if files.iter().any(is_on) {
             wanted.push((SANDBOX, self.run_dir.as_str().into()));
         }
-        let mut changes = edit::plan(&self.file(), wanted, backup)?;
+        Ok(wanted)
+    }
+
+    /// The settings for `claude --settings`.
+    pub fn for_session(&self) -> Result<Value> {
+        let mut settings = json!({});
+        for (setting, value) in self.wanted()? {
+            let (path, value) = match setting.strip_suffix("[]") {
+                Some(path) => (path, json!([value])),
+                None => (setting, value),
+            };
+            let place = path.split('.').fold(&mut settings, |v, name| &mut v[name]);
+            *place = value;
+        }
+        Ok(settings)
+    }
+
+    /// What is missing in the settings of the user.
+    pub fn changes(&self, backup: &str) -> Result<Vec<Change>> {
+        let mut changes = edit::plan(&self.file(), self.wanted()?, backup)?;
         for change in &mut changes {
             change.loosens_sandbox =
                 change.setting == SANDBOX && matches!(change.what, What::Add(_));

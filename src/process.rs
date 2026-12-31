@@ -6,6 +6,7 @@ use std::io::{IsTerminal, Read};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::mpsc;
 
 /// The command line for messages, without line breaks and what follows them.
@@ -181,6 +182,35 @@ pub fn restore_stdin(stdin: OwnedFd) -> std::io::Result<()> {
         return Err(std::io::Error::last_os_error());
     }
     Ok(())
+}
+
+static CHILD: AtomicI32 = AtomicI32::new(0);
+
+/// For a program that we wait for and clean up after. A terminal sends signals of the keyboard to
+/// the program too, and the others are forwarded.
+pub fn outlive_signals(child: i32) {
+    extern "C" fn forward(signal: i32) {
+        // SAFETY: Can be used in signal handlers.
+        unsafe { libc::kill(CHILD.load(Ordering::SeqCst), signal) };
+    }
+    extern "C" fn nothing(_: i32) {}
+    CHILD.store(child, Ordering::SeqCst);
+    let forward = forward as extern "C" fn(i32) as libc::sighandler_t;
+    let nothing = nothing as extern "C" fn(i32) as libc::sighandler_t;
+    let handlers = [
+        (libc::SIGTERM, forward),
+        (libc::SIGHUP, forward),
+        (libc::SIGINT, nothing),
+        (libc::SIGQUIT, nothing),
+    ];
+    for (signal, handler) in handlers {
+        // SAFETY: The handlers only use functions that are safe there.
+        unsafe {
+            if libc::signal(signal, handler) == libc::SIG_IGN {
+                libc::signal(signal, libc::SIG_IGN); // For example with nohup.
+            }
+        }
+    }
 }
 
 #[cfg(test)]
