@@ -3,6 +3,7 @@
 //! Large parts are ported from <https://github.com/devcontainers/cli>, see THIRD_PARTY_NOTICES.md.
 
 mod archive;
+mod bridge;
 mod build;
 pub mod cli;
 mod collection;

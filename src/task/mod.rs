@@ -6,6 +6,7 @@ pub mod compose;
 pub mod git_view;
 pub mod names;
 pub mod ports;
+pub mod protect;
 pub mod state;
 pub mod volumes;
 

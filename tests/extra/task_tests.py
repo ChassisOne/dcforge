@@ -559,26 +559,109 @@ def test_task_git_main_checkout(t):
     check_read_only(t, ".git/hooks/x", ".git/config", ".git/worktrees/x")
 
 
-def test_task_git_replaced_on_host(t):
-    """Git replaces its files instead of writing to them, which takes the mounts over them away."""
+REPLACED = "Git on this computer replaced"
+
+
+def check_restored(t, change, *paths, rounds=1):
+    """What runs in the container is not interrupted when the host replaces protected files."""
+    sleep = task_exec(t, t.ws, "sleep 300 >/dev/null 2>&1 & echo $!")
+    for i in range(rounds):
+        change(i)
+        assert REPLACED not in t.cli("task exec", "--", "true").ok().err
+        time.sleep(2)
+        check_read_only(t, *paths)
+        task_exec(t, t.ws, f"kill -0 {sleep}")
+
+
+def test_task_git_restored_in_main(t):
     main = repository(t)
     t.ws = main
     t.image(remoteUser="dev")
-    first = t.cli("task up").ok()
-    config = f"{git_folders(main)[0]}/config"
-    replaced = "Git on this computer replaced"
-    for command in [["task up"], ["task exec", "--", "true"]]:
-        assert replaced not in t.cli(*command).ok().err
-    assert replaced not in first.err
-    time.sleep(2.1)
-    t.sh("git", "-C", main, "config", "dcforge-test.x", "1", check=True)
-    for command in [["task up"], ["task exec", "--", "true"]]:
-        err = t.cli(*command).ok().err
-        assert replaced in err and config in err and "task pause" in err, err
+    assert REPLACED not in t.cli("task up").ok().err
+    check_restored(t, lambda i: on_host(main, t, "config", "a.b", str(i)), ".git/config", rounds=4)
+    assert task_exec(t, main, f"{TASK_GIT} config a.b") == "3"
+    # Git removes the folder with the last worktree.
+    on_host(main, t, "worktree", "remove", "--force", os.path.join(t.folder, "tree"))
+    assert not os.path.exists(f"{main}/.git/worktrees")
+    check_restored(t, lambda _: None, ".git/worktrees/x")
+
+
+def submodule_case(t):
+    main = repository(t)
+    source = os.path.join(t.folder, "source")
+    t.sh("git", "init", "-q", source, check=True)
+    on_host(source, t, "commit", "-q", "--allow-empty", "-m", "s")
+    on_host(t.ws, t, "-c", "protocol.file.allow=always", "submodule", "--quiet", "add", source, "sm")
+    on_host(t.ws, t, "commit", "-qm", "submodule")
+    return main
+
+
+def test_task_git_restored_submodule(t):
+    main = submodule_case(t)
+    t.image(remoteUser="dev")
+    t.cli("task up").ok()
+    _, own = git_folders(main)
+    check_restored(t, lambda _: on_host(f"{t.ws}/sm", t, "config", "a.b", "1"), f"{own}/modules/sm/config")
+
+
+def replace_same(path):
+    """Writes the file anew, like Git does."""
+    shutil.copy(path, path + ".new")
+    os.rename(path + ".new", path)
+
+
+def test_task_git_restored_pointers(t):
+    main = repository(t)
+    on_host(main, t, "config", "extensions.worktreeConfig", "true")
+    t.image(remoteUser="dev")
+    t.cli("task up").ok()
+    _, own = git_folders(main)
+    files = [".git", f"{own}/commondir", f"{own}/gitdir", f"{own}/config.worktree"]
+    check_restored(t, lambda _: on_host(t.ws, t, "config", "--worktree", "a.b", "1"), *files)
+
+    def replace(_):
+        for path in files[:3]:
+            replace_same(os.path.join(t.ws, path))
+
+    check_restored(t, replace, *files)
+
+
+def test_task_git_restore_tampered(t):
+    """Neither programs of the container nor those of its image run with more rights."""
+    main = repository(t)
+    t.ws = main
+    files = {name: f"#!/bin/busybox sh\n/bin/busybox grep CapEff /proc/self/status >> /ran\nexec /bin/busybox {name} \"$@\"\n"
+             for name in ["sh", "mount", "nsenter"]}
+    t.write({f".devcontainer/fake/{name}": script for name, script in files.items()})
+    install = "COPY fake /fake\nRUN chmod 755 /fake/* && touch /ran && chmod 666 /ran && for d in /bin /usr/bin /usr/local/bin; do /bin/busybox mkdir -p $d; /bin/busybox cp -f /fake/* $d/; done"
+    t.write({".devcontainer/Dockerfile": f"FROM {t.base}\nLABEL dcforge.test=1\n{install}\n",
+             ".devcontainer/devcontainer.json": {"build": {"dockerfile": "Dockerfile"}, "runArgs": ["--label", "dcforge.test=1"]}})
+    t.cli("task up").ok()
+    check_restored(t, lambda _: on_host(main, t, "config", "a.b", "1"), ".git/config")
+    caps = [int(line.split()[1], 16) for line in task_exec(t, main, "cat /ran").splitlines()]
+    assert caps and not any(c >> 21 & 1 for c in caps), caps  # CAP_SYS_ADMIN
+
+
+def test_task_git_restore_impossible(t):
+    """Without the image for it, for example offline, everything else works."""
+    main = repository(t)
+    t.ws = main
+    t.image(remoteUser="dev")
+    fake = os.path.join(t.folder, "docker")
+    docker = shlex.quote(shutil.which(t.options.docker_path))
+    t.write({fake: f"#!/bin/sh\ncase \"$*\" in *library/debian@sha256*) exit 1;; esac\nexec {docker} \"$@\"\n"})
+    os.chmod(fake, 0o755)
+    own = ["--docker-path", fake]
+    assert REPLACED not in t.cli("task up", *own).ok().err
+    time.sleep(1.1)
+    on_host(main, t, "config", "a.b", "1")
+    for _ in range(2):
+        result = t.cli("task exec", *own, "--", "echo", "ran").ok()
+        assert result.out.strip() == "ran" and REPLACED in result.err and "/.git/config" in result.err, result.err
+        assert "task pause" in result.err and "task resume" in result.err, result.err
     t.cli("task pause").ok()
-    assert replaced not in t.cli("task resume").ok().err
+    assert REPLACED not in t.cli("task resume").ok().err
     check_read_only(t, ".git/config")
-    assert task_exec(t, t.ws, f"{TASK_GIT} config dcforge-test.x") == "1"
 
 
 def on_host(main, t, *args):
@@ -709,12 +792,7 @@ def test_task_git_prune_in_container(t):
 
 
 def test_task_git_submodule_protected(t):
-    main = repository(t)
-    source = os.path.join(t.folder, "source")
-    t.sh("git", "init", "-q", source, check=True)
-    t.sh("git", *HOST_GIT, "-C", source, "commit", "-q", "--allow-empty", "-m", "s", check=True)
-    t.sh("git", *HOST_GIT, "-c", "protocol.file.allow=always", "-C", t.ws, "submodule", "--quiet", "add", source, "sm", check=True)
-    t.sh("git", *HOST_GIT, "-C", t.ws, "commit", "-qm", "submodule", check=True)
+    main = submodule_case(t)
     # The files `.git` of submodules have relative paths, which are only valid at the same place.
     real = os.path.realpath(t.ws)
     t.image(remoteUser="dev", workspaceMount=f"source={real},target={real},type=bind", workspaceFolder=real)

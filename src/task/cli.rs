@@ -1,7 +1,7 @@
 //! The commands of `dcforge task`.
 
 use super::state::{self, TaskState};
-use super::{git_view, ports, Task, TaskLock, TASK_LABEL, WORKSPACE_LABEL};
+use super::{git_view, ports, protect, Task, TaskLock, TASK_LABEL, WORKSPACE_LABEL};
 use crate::cli::{
     exec_exit_code, exit_code, fail, log_error, log_start, print_result, result, up_options, Found,
 };
@@ -135,26 +135,24 @@ fn run_up(args: &Args, must_exist: bool) -> ExitCode {
             dev_container(&task, &docker)?;
         }
         let up = task_up(&task, args, &docker, &args.oci(&docker.log)?)?;
-        warn_about_replaced(&task, &dev_container(&task, &docker)?, &docker.log);
+        prepare_protection(&task, &docker);
+        protect::check_task(&docker, &task.id, &dev_container(&task, &docker)?)?;
         let ports = ports(&task, &docker)?;
         Ok(up_entries(&task, up, ports))
     });
     print(&log, outcome)
 }
 
-/// The container only gets its mounts back when it starts, which would end what runs in it.
-fn warn_about_replaced(task: &Task, container: &Value, log: &Log) {
-    let started = container["State"]["StartedAt"].as_str();
-    let Some(started) = started.and_then(state::parse_time) else {
+/// Without the image, for example offline, there is only a warning when it would be necessary.
+fn prepare_protection(task: &Task, docker: &Docker) {
+    if worktree::repository(&task.workspace).is_none() {
         return;
-    };
-    let replaced = worktree::replaced(&task.workspace, &container["Mounts"], started);
-    if !replaced.is_empty() {
+    }
+    if let Err(e) = protect::prepare_helper(docker) {
         let text = format!(
-            "Git on this computer replaced {} after the environment started, so it is not read-only in the container anymore. 'dcforge task pause' and then 'dcforge task resume' protect it again.",
-            replaced.join(", ")
+            "The files of Git can't be protected again if Git on this computer replaces them: {e}"
         );
-        log.write(&text, Level::Warning);
+        docker.log.write(&text, Level::Info);
     }
 }
 
@@ -218,7 +216,7 @@ fn running(task: &Task, args: &Args, docker: &Docker) -> Result<Value> {
     let is_running = |c: &Value| c["State"]["Status"] == "running";
     let container = dev_container(task, docker)?;
     if is_running(&container) {
-        warn_about_replaced(task, &container, &docker.log);
+        protect::check_task(docker, &task.id, &container)?;
         return Ok(container);
     }
     // Lifecycle commands could read the input of the command, unless somebody types it.

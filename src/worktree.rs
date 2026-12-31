@@ -68,7 +68,7 @@ impl Mount {
 }
 
 /// The path relative to the folder if it is there.
-fn strip_folder<'a>(path: &'a str, folder: &str) -> Option<&'a str> {
+pub(crate) fn strip_folder<'a>(path: &'a str, folder: &str) -> Option<&'a str> {
     let rest = path.strip_prefix(folder.trim_end_matches('/'))?;
     (rest.is_empty() || rest.starts_with('/')).then(|| rest.trim_start_matches('/'))
 }
@@ -293,44 +293,6 @@ pub fn protected_mounts(workspace_root: &str, mounts: &[Mount]) -> Result<Vec<Mo
         }
     }
     Ok(protection.added)
-}
-
-/// The read-only files and folders of the repository that are others now than when the container
-/// started, in seconds since 1970. Git writes a new file and renames it, and with the old one its
-/// mount goes away. `mounts` are those in the details of the container.
-///
-/// Without `HEAD` and `index` of the main worktree, which change all the time and can't run anything.
-pub fn replaced(workspace_root: &str, mounts: &Value, started: u64) -> Vec<String> {
-    let Some((folder, common)) = repository(workspace_root) else {
-        return Vec::new();
-    };
-    let real = |path: &str| {
-        let real = std::fs::canonicalize(path);
-        real.map_or_else(|_| path.to_owned(), |p| p.to_string_lossy().into_owned())
-    };
-    let (folder, common) = (real(&folder), real(&common));
-    let is_of_git = |path: &str| match strip_folder(path, &common) {
-        Some(name) => !matches!(name, "HEAD" | "index"),
-        None => strip_folder(path, &folder).is_some() && paths::basename(path) == ".git",
-    };
-    let is_new = |path: &str| {
-        let Ok(created) = std::fs::metadata(path).and_then(|m| m.created()) else {
-            return !exists(path); // Not all file systems know the time.
-        };
-        let created = created.duration_since(std::time::UNIX_EPOCH);
-        // The clock of a virtual machine can be a bit behind.
-        created.is_ok_and(|time| time.as_secs() > started + 1)
-    };
-    let mut found = Vec::new();
-    for mount in mounts.as_array().into_iter().flatten() {
-        let source = mount["Source"].as_str().unwrap_or("");
-        let source = source.strip_prefix("/host_mnt").unwrap_or(source); // Docker Desktop.
-        let is_protected = mount["RW"] == false && is_of_git(source);
-        if is_protected && is_new(source) && !found.iter().any(|f| f == source) {
-            found.push(source.to_owned());
-        }
-    }
-    found
 }
 
 fn exists(path: &str) -> bool {
@@ -731,30 +693,6 @@ mod tests {
         assert!(!repository
             .protected("t", &mounts)
             .contains(&same("t/.git", true)));
-    }
-
-    #[test]
-    fn finds_replaced_files() {
-        let repository = Repository::new();
-        let mount = |path: &str, rw: bool| json!({"Source": repository.path(path), "RW": rw});
-        let mounts = json!([
-            mount("main/.git/config", false),
-            mount("main/.git/config", false),
-            mount("main/.git/hooks", true),
-            mount("main/.git/index", false),
-            mount("main/.git/worktrees", false),
-            mount("t/.git", false),
-            mount("t/file", false),
-            mount("u/.git", false),
-        ]);
-        let of = |started| replaced(&repository.path("t"), &mounts, started);
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-        assert!(of(now.unwrap().as_secs()).is_empty());
-        let expected = ["main/.git/config", "main/.git/worktrees", "t/.git"];
-        assert_eq!(of(0), expected.map(|path| repository.path(path)));
-        // One that is gone.
-        std::fs::remove_file(repository.path("t/.git")).unwrap();
-        assert!(replaced(&repository.path("t"), &mounts, 0).is_empty()); // Not a worktree anymore.
     }
 
     #[test]

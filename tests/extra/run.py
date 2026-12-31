@@ -61,7 +61,8 @@ class Case:
         self.folder = os.path.join(ROOT, f"dcforge-x-{self.name}")
         self.ws = os.path.join(self.folder, f"x-{self.name}")  # Compose projects are named after it.
         self.workspaces = []  # Others that the test uses.
-        self.env = dict(os.environ)
+        # Not those of the user.
+        self.env = {**os.environ, "DCFORGE_RUN_DIR": os.path.join(self.folder, "run"), "DCFORGE_CONFIG_DIR": os.path.join(self.folder, "config")}
         self.base = ("localhost/" if self.podman else "") + BASE
 
     def sh(self, *args, env=None, check=False, timeout=170, stdin="", cwd=None):
