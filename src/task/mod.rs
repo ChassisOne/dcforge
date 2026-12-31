@@ -9,11 +9,12 @@ pub mod ports;
 pub mod protect;
 pub mod state;
 pub mod volumes;
+pub mod workspace;
 
 use crate::config::Location;
 use crate::docker::{CONFIG_FILE_LABEL, HOST_FOLDER_LABEL};
 use crate::error::{Error, Result};
-use crate::{paths, worktree};
+use crate::{bridge, paths, worktree};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::os::fd::AsRawFd;
@@ -25,7 +26,7 @@ pub const WORKSPACE_LABEL: &str = "dev.dcforge.task.workspace";
 pub const CONFIG_LABEL: &str = "dev.dcforge.task.config";
 pub const SCHEMA_LABEL: &str = "dev.dcforge.task.schema";
 /// Changes when containers of older versions can't be used anymore.
-pub const SCHEMA: &str = "1";
+pub const SCHEMA: &str = "2";
 
 /// A workspace folder with one of its configurations.
 #[derive(Clone, Debug, PartialEq)]
@@ -123,6 +124,7 @@ impl Task {
             config_file: Some(self.config.clone()),
             mount_git_root: true,
             mount_worktree_repository: true,
+            same_path: true,
             consistency: Some("cached".into()),
             ..Default::default()
         }
@@ -222,7 +224,7 @@ impl TaskLock {
 }
 
 fn lock_file(id: &str) -> Result<String> {
-    let folder = format!("{}/tasks", paths::create_cache_folder()?);
+    let folder = format!("{}/locks", bridge::run_dir()?);
     std::fs::create_dir_all(&folder)?;
     Ok(format!("{folder}/{id}.lock"))
 }
@@ -337,7 +339,7 @@ mod tests {
                 "dev.dcforge.task.repo=r",
                 "dev.dcforge.task.workspace=/x/w",
                 "dev.dcforge.task.config=/x/w/.devcontainer/devcontainer.json",
-                "dev.dcforge.task.schema=1"
+                "dev.dcforge.task.schema=2"
             ]
         );
         assert_eq!(task.labels().len(), 7);

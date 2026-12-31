@@ -400,9 +400,10 @@ impl Up<'_> {
         };
         let mut protected = Vec::new();
         let mut repository = None;
+        let same_path = self.service_same_path(project, service, &merged)?;
         if let Some(root) = self.worktree_root() {
             let added = worktree::configured(&merged, &self.options.mounts);
-            let mounts = worktree::service_mounts(service, added);
+            let mounts = worktree::service_mounts(service, added.chain(&same_path));
             repository = worktree::common_dir_mount(root, &mounts, self.log());
             if self.options.task.is_some() {
                 (repository, protected) = protect(root, mounts, repository)?;
@@ -419,6 +420,7 @@ impl Up<'_> {
             image: Some(updated).filter(|u| *u != image),
             labels: &labels,
             mounts: &self.options.mounts,
+            same_path,
             repository,
             protected,
             use_gpu,
@@ -443,6 +445,36 @@ impl Up<'_> {
         let mut args = built.files;
         args.extend(["-f".to_owned(), file]);
         Ok(args)
+    }
+
+    /// What to add to the service of a task for the path of the host.
+    fn service_same_path(
+        &self,
+        project: &compose::Project,
+        service: &Obj,
+        merged: &Obj,
+    ) -> Result<Vec<Value>> {
+        let Some(task) = &self.options.task else {
+            return Ok(Vec::new());
+        };
+        let root = self.mounted_root(task);
+        let mut volumes = task::workspace::service_volumes(service);
+        let configured = worktree::configured(merged, &self.options.mounts);
+        volumes.extend(configured.cloned());
+        let mut added = Vec::new();
+        // podman-compose does not replace what the service has at the same place.
+        if !project.is_podman_compose()? {
+            added = task::workspace::name_anonymous_volumes(&root, &task.workspace, &volumes);
+            volumes.extend(added.iter().cloned());
+        }
+        let same_path = task::workspace::same_path_mounts(&root, &task.workspace, &volumes);
+        added.extend(same_path);
+        Ok(added)
+    }
+
+    fn mounted_root(&self, task: &Task) -> String {
+        let root = self.options.location.mounted_root();
+        root.unwrap_or_else(|| task.workspace.clone())
     }
 
     /// Connects to the running container and runs the lifecycle commands.
@@ -634,6 +666,11 @@ impl Up<'_> {
         }
         let mounts = merged.get("mounts").and_then(Value::as_array);
         let mut mounts = mounts.cloned().unwrap_or_default();
+        let all = mount.iter().chain(&mounts).chain(&self.options.mounts);
+        let all: Vec<_> = all.cloned().collect();
+        let root = self.mounted_root(task);
+        let same_path = task::workspace::same_path_mounts(&root, &task.workspace, &all);
+        mounts.extend(same_path);
         mounts = task::volumes::prefix_mounts(&mounts, &prefix, shared);
         let mount = task::volumes::prefix_mounts(mount.as_slice(), &prefix, shared);
         let names = task::volumes::volume_names(&[&*mounts, &*mount].concat());

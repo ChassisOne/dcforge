@@ -1101,6 +1101,7 @@ impl Args {
                 || matches!(self.command, "outdated" | "upgrade"),
             mount_worktree_common_dir: self.bool(COMMON_DIR),
             mount_worktree_repository: self.bool(COMMON_DIR) || !self.is_given(COMMON_DIR),
+            same_path: false,
             consistency: self.text("workspace-mount-consistency"),
         }
     }

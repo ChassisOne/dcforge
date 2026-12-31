@@ -39,7 +39,7 @@ impl Mount {
     }
 
     /// From an object, or the value of `--mount`. Only with a source.
-    fn parse(mount: &Value) -> Option<Self> {
+    pub(crate) fn parse(mount: &Value) -> Option<Self> {
         match mount {
             Value::Object(fields) => Self::from_fields(fields),
             Value::String(text) => Self::from_fields(&mount_fields(text)),
@@ -61,7 +61,7 @@ impl Mount {
     }
 
     /// Where the container has a path of the host.
-    fn map(&self, path: &str) -> Option<String> {
+    pub(crate) fn map(&self, path: &str) -> Option<String> {
         let rest = strip_folder(path, &self.source)?;
         Some(paths::resolve(&self.target, rest))
     }
@@ -74,18 +74,21 @@ pub(crate) fn strip_folder<'a>(path: &'a str, folder: &str) -> Option<&'a str> {
 }
 
 /// Splits comma-separated fields, which can be quoted.
-fn mount_fields(text: &str) -> Obj {
+pub(crate) fn split_fields(text: &str) -> impl Iterator<Item = &str> {
     let mut quoted = false;
-    let fields = text.split(|c| {
+    text.split(move |c| {
         quoted ^= c == '"';
         c == ',' && !quoted
-    });
+    })
+}
+
+fn mount_fields(text: &str) -> Obj {
     let pair = |field: &str| {
         let field = field.trim_matches('"');
         let (name, value) = field.split_once('=')?;
         Some((name.to_owned(), value.into()))
     };
-    fields.filter_map(pair).collect()
+    split_fields(text).filter_map(pair).collect()
 }
 
 /// What `docker run` mounts.

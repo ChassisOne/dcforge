@@ -45,12 +45,12 @@ def test_task_up_labels_and_json(t):
     assert up["outcome"] == "success" and len(up["taskId"]) == 12, up
     name = os.path.basename(real)
     assert up["name"] == f"{name}/{name}" and up["workspaceFolder"] == real, up
-    assert up["remoteWorkspaceFolder"] == f"/workspaces/{name}" and up["ports"] == [], up
+    assert up["remoteWorkspaceFolder"] == real and up["ports"] == [], up
     assert "composeProjectName" not in up, up
     found = labels(t.inspect(up["containerId"]))
     config = f"{real}/.devcontainer/devcontainer.json"
     expected = {TASK: up["taskId"], "devcontainer.local_folder": real, "devcontainer.config_file": config,
-                f"{TASK}.schema": "1", f"{TASK}.workspace": real, f"{TASK}.config": config, f"{TASK}.repo": name}
+                f"{TASK}.schema": "2", f"{TASK}.workspace": real, f"{TASK}.config": config, f"{TASK}.repo": name}
     assert {k: found.get(k) for k in expected} == expected, found
     assert t.cli("task up").ok().json["containerId"] == up["containerId"]
     # Also by its ID, and through a link.
@@ -106,6 +106,63 @@ def test_task_up_env_project_name(t):
 
 def test_task_up_folder_project_name(t):
     check_project_names(t, *both(t, t.compose), f"x-{t.name}_devcontainer")
+
+
+def test_task_same_path(t):
+    """The container has the workspace at the path of the host, and where the configuration has it."""
+    command = "pwd > cwd && echo ${containerWorkspaceFolder} > variable"
+    for configure, old in [(t.image, f"/workspaces/{os.path.basename(t.ws)}"), (t.compose, "/w")]:
+        configure(postCreateCommand=command)
+        t.write({"file": "x"})
+        up = t.cli("task up").ok().json
+        real = os.path.realpath(t.ws)
+        assert up["remoteWorkspaceFolder"] == real, up
+        assert t.cli("task exec", "--", "pwd").ok().out == f"{real}\n"
+        assert task_exec(t, t.ws, f"cat {old}/file {old}/cwd {old}/variable") == f"x{real}\n{real}"
+        t.cli("task rm").ok()
+
+
+def test_task_same_path_node_modules(t):
+    """What is mounted in the workspace is at both paths, also volumes without a name."""
+    old = f"/workspaces/{os.path.basename(t.ws)}"
+    mounts = [f"source=a,target={old}/a,type=volume", "source=b,target=${containerWorkspaceFolder}/b,type=volume"]
+    volumes = ["..:/w", "vol-a:/w/a", "/w/b", {"type": "bind", "source": "..", "target": "/w/c", "read_only": True}]
+    for configure, old in [(lambda: t.image(mounts=mounts), old),
+                           (lambda: t.compose(app={"volumes": volumes}, top={"volumes": {"vol-a": None}}), "/w")]:
+        configure()
+        t.cli("task up").ok()
+        for name in ["a", "b"]:
+            assert task_exec(t, t.ws, f"echo {name} > {old}/{name}/x && cat {name}/x") == name
+            assert os.listdir(f"{t.ws}/{name}") == []
+        if old == "/w":
+            assert t.cli("task exec", "--", "touch", "c/x").code != 0
+        t.cli("task rm").ok()
+
+
+def test_task_same_path_submodule(t):
+    submodule_case(t)
+    t.image(remoteUser="dev")
+    t.cli("task up").ok()
+    task_exec(t, t.ws, f"{TASK_GIT} submodule status && {TASK_GIT} -C sm status")
+
+
+def test_task_old_schema(t):
+    t.image()
+    up = t.cli("task up").ok().json
+    found = labels(t.inspect(up["containerId"]))
+    t.docker("rm", "-f", up["containerId"])
+    found = {k: v for k, v in found.items() if k.startswith((TASK, "devcontainer.", "dcforge."))}
+    found = {**found, f"{TASK}.schema": "1"}
+    args = [a for k, v in found.items() for a in ["--label", f"{k}={v}"]]
+    old = t.docker("run", "-d", *args, t.base, "sleep", "600")
+    for command in [["up"], ["exec", "--", "true"], ["shell", "--", "true"], ["resume"], ["ports"]]:
+        result = t.cli(f"task {command[0]}", *command[1:])
+        assert result.code == 1 and "Run 'dcforge task rm' and then 'dcforge task up'" in result.err, vars(result)
+    assert up["taskId"] in t.cli("task list", ws=False).ok().out
+    t.cli("task pause").ok()
+    t.cli("task rm").ok()
+    assert old not in t.docker("ps", "-aq", "--no-trunc")
+    t.cli("task up").ok()
 
 
 def start(t, *args, **kwargs):

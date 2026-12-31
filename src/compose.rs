@@ -827,6 +827,8 @@ pub struct ContainerOverride<'a> {
     pub labels: &'a [String],
     /// Additional mounts.
     pub mounts: &'a [Value],
+    /// More of them, for the path of the host in a task. Objects are like in Compose files.
+    pub same_path: Vec<Value>,
     /// The repository of the Git worktree.
     pub repository: Option<worktree::Mount>,
     /// Mounts over parts of the repository, for a task.
@@ -907,6 +909,18 @@ fn uses_network_of_container(service: &Obj) -> bool {
 /// `$` starts a variable in Compose files.
 fn escape_dollar(text: &str) -> String {
     text.replace('$', "$$")
+}
+
+fn escape_dollars(value: &Value) -> Value {
+    match value {
+        Value::String(text) => escape_dollar(text).into(),
+        Value::Array(values) => values.iter().map(escape_dollars).collect(),
+        Value::Object(fields) => {
+            let fields = fields.iter().map(|(k, v)| (k.clone(), escape_dollars(v)));
+            Value::Object(fields.collect())
+        }
+        value => value.clone(),
+    }
 }
 
 /// Escapes text for single quotes.
@@ -1025,13 +1039,26 @@ while sleep 1 & wait $$!; do :; done", "-"{arguments}]"#
             let target = target.map_or_else(|| "undefined".into(), to_js_string);
             source.map_or(String::new(), |s| format!("{s}:")) + &target
         };
+        let same_path = self.same_path.iter().map(|mount| {
+            let Some(fields) = mount.as_object() else {
+                return volume(&parse_mount(mount));
+            };
+            let mut fields = fields.clone();
+            fields.shift_remove("external");
+            stringify(&escape_dollars(&fields.into()))
+        });
         let repository = self.repository.iter().chain(&self.protected).map(|m| {
             let read_only = if m.read_only { ":ro" } else { "" };
             quoted(&format!("{}:{}{read_only}", m.source, m.target))
         });
         text += &list(
             "volumes",
-            mounts.iter().map(volume).chain(repository).collect(),
+            mounts
+                .iter()
+                .map(volume)
+                .chain(same_path)
+                .chain(repository)
+                .collect(),
         );
         if self.use_gpu {
             text += "
@@ -1043,7 +1070,13 @@ while sleep 1 & wait $$!; do :; done", "-"{arguments}]"#
         }
         let is_named =
             |m: &&Obj| get_str(m, "type") == Some("volume") && get_truthy(m, "source").is_some();
-        let volumes: Vec<_> = mounts.iter().filter(is_named).collect();
+        let mut volumes: Vec<_> = mounts.iter().filter(is_named).collect();
+        let same_path: Vec<_> = self.same_path.iter().map(parse_mount).collect();
+        for mount in same_path.iter().filter(is_named) {
+            if !volumes.iter().any(|v| v["source"] == mount["source"]) {
+                volumes.push(mount);
+            }
+        }
         if !volumes.is_empty() {
             text += "\nvolumes:";
         }
@@ -1193,6 +1226,7 @@ mod tests {
             image: Some("i-uid".into()),
             labels: &["a=it's $1".to_owned()],
             mounts: &mounts,
+            same_path: Vec::new(),
             repository: None,
             protected: Vec::new(),
             use_gpu: true,
@@ -1253,6 +1287,7 @@ volumes:
                 image: None,
                 labels: &[],
                 mounts: &[],
+                same_path: Vec::new(),
                 repository: None,
                 protected: Vec::new(),
                 use_gpu: false,

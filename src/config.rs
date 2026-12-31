@@ -20,6 +20,8 @@ pub struct Location {
     pub mount_worktree_common_dir: bool,
     /// Whether to mount the repository of a Git worktree where the worktree expects it.
     pub mount_worktree_repository: bool,
+    /// Whether the container also has the workspace at the path of the host, and uses that.
+    pub same_path: bool,
     /// Consistency of the workspace mount; `None` is the default for reading.
     pub consistency: Option<String>,
 }
@@ -162,7 +164,21 @@ impl Location {
             ..Default::default()
         }
         .resolve_container_folder()?;
+        let mut context = context;
+        let same_path = self.workspace_root().filter(|_| self.same_path);
+        let configured_mount = raw.get("workspaceMount").filter(|_| same_path.is_some());
+        // Where the configuration has the workspace.
+        let configured_mount = configured_mount.map(|m| context.apply(m)).transpose()?;
+        if let Some(root) = same_path {
+            context.container_workspace_folder = Some(root.to_owned());
+        }
         let mut config = context.apply_obj(&raw)?;
+        if let Some(root) = same_path {
+            config.insert("workspaceFolder".into(), root.into());
+        }
+        if let Some(mount) = configured_mount {
+            config.insert("workspaceMount".into(), mount);
+        }
         if let Some(folder @ Value::String(_)) = config.get("workspaceFolder") {
             workspace.folder = Some(folder.clone());
         }
@@ -186,6 +202,13 @@ impl Location {
         }))
     }
 
+    /// The folder that is mounted for the workspace: that of the Git repository, or its own.
+    pub fn mounted_root(&self) -> Option<String> {
+        let root = self.workspace_root()?;
+        let git_root = self.mount_git_root.then(|| git_root(root)).flatten();
+        Some(git_root.unwrap_or_else(|| root.to_owned()))
+    }
+
     fn workspace_config(&self, config: &Obj) -> WorkspaceConfig {
         let folder = config.get("workspaceFolder").filter(|v| truthy(v)).cloned();
         if config.contains_key("dockerComposeFile") {
@@ -206,12 +229,7 @@ impl Location {
         if folder.is_some() && result.mount.is_some() {
             return result;
         }
-        let git_root = if self.mount_git_root {
-            git_root(root)
-        } else {
-            None
-        };
-        let host_folder = git_root.unwrap_or_else(|| root.to_owned());
+        let host_folder = self.mounted_root().unwrap_or_else(|| root.to_owned());
         let mut container_folder = join("/workspaces", paths::basename(&host_folder));
         if self.mount_git_root && self.mount_worktree_common_dir {
             if let Some((folder, host_common, container_common)) = worktree_folders(&host_folder) {

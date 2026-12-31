@@ -1,7 +1,7 @@
 //! The commands of `dcforge task`.
 
 use super::state::{self, TaskState};
-use super::{git_view, ports, protect, Task, TaskLock, TASK_LABEL, WORKSPACE_LABEL};
+use super::{git_view, ports, protect, workspace, Task, TaskLock, TASK_LABEL, WORKSPACE_LABEL};
 use crate::cli::{
     exec_exit_code, exit_code, fail, log_error, log_start, print_result, result, up_options, Found,
 };
@@ -95,9 +95,16 @@ fn docker(args: &Args, task: Option<&Task>) -> Docker {
 
 /// `up` for the task. The caller has its lock.
 fn task_up(task: &Task, args: &Args, docker: &Docker, oci: &oci::Client) -> Result<up::Success> {
+    if let Some(container) = docker.find_container(&task.id_labels())? {
+        workspace::check_schema(&container)?;
+    }
+    let location = task.location();
+    for path in location.mounted_root().iter().chain([&task.workspace]) {
+        workspace::check_path(path)?;
+    }
     host_share::check_workspace(&task.workspace, docker)?;
     git_view::update(&task.workspace)?;
-    let mut options = up_options(args, task.location(), Obj::new());
+    let mut options = up_options(args, location, Obj::new());
     options.container = container_options(args);
     options.id_labels = Some(task.id_labels());
     options.update_uid_default = "on".into();
@@ -121,7 +128,10 @@ fn dev_container(task: &Task, docker: &Docker) -> Result<Value> {
         let text = "No environment for this task yet. Run 'dcforge task up' first.";
         Error::described(text.to_owned())
     };
-    docker.find_container(&task.id_labels())?.ok_or_else(error)
+    let container = docker.find_container(&task.id_labels())?;
+    let container = container.ok_or_else(error)?;
+    workspace::check_schema(&container)?;
+    Ok(container)
 }
 
 /// `up` and `resume`, which only differ if there is nothing yet.
