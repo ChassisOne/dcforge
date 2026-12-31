@@ -5,6 +5,8 @@
 
 mod client;
 mod daemon;
+#[allow(dead_code)] // Until the bridges of the agents use it.
+pub mod place;
 mod pool;
 mod protocol;
 

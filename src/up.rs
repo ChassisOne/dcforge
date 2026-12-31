@@ -1,6 +1,7 @@
 //! `devcontainer up` for single containers, ported from upstream's `singleContainer.ts`,
 //! `containerFeatures.ts` and `configContainer.ts`.
 
+use crate::bridge::place;
 use crate::build::{self, BuildFolder, Builder};
 use crate::config::{is_dockerfile_config, Config, Location, WorkspaceConfig};
 use crate::container::{self, Container};
@@ -829,10 +830,15 @@ impl Up<'_> {
         Ok(args)
     }
 
-    /// The labels of a task's containers besides those that identify the dev container.
+    /// The labels of a task's dev container besides those that identify it.
     fn task_labels(&self) -> Vec<String> {
-        let task = self.options.task.as_ref();
-        task.map(Task::extra_labels).unwrap_or_default()
+        let Some(task) = &self.options.task else {
+            return Vec::new();
+        };
+        let commands = json!(place::host_commands(&self.config.config));
+        let mut labels = task.extra_labels();
+        labels.push(format!("{}={commands}", place::HOST_COMMANDS_LABEL));
+        labels
     }
 
     /// The workspace folder if the repository of a Git worktree should be mounted.

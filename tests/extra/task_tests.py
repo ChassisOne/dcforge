@@ -62,6 +62,16 @@ def test_task_up_labels_and_json(t):
     assert unknown.code == 1 and unknown.json["outcome"] == "error" and "0123456789ab" in unknown.err, unknown.err
 
 
+def test_task_host_commands_label(t):
+    """What runs on the host is fixed when the container is created."""
+    name = "dev.dcforge.hostCommands"
+    for configure in [t.image, t.compose]:
+        configure(customizations={"dcforge": {"hostCommands": ["gh", "it's $1"]}})
+        up = t.cli("task up").ok().json
+        assert json.loads(labels(t.inspect(up["containerId"]))[name]) == ["gh", "it's $1"]
+        t.cli("task rm").ok()
+
+
 def test_task_up_errors(t):
     result = t.cli("task up")
     assert result.code == 1 and "not found" in result.json["message"], result.out
